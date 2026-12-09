@@ -361,3 +361,25 @@ func TestUnavailableSnapshotEmitsStatusWithoutRatioSeries(t *testing.T) {
 		t.Fatalf("synthetic window label leaked into the scrape:\n%s", body)
 	}
 }
+
+// A gateway operator watches memory, CPU, and GC on the same scrape as the
+// request counters, so the process's own runtime series must be registered.
+func TestScrapeExposesRuntimeAndProcessMetrics(t *testing.T) {
+	m, err := New(func() bool { return true }, "test-version")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = m.Shutdown(context.Background()) }()
+
+	body := scrape(t, m)
+	for _, want := range []string{
+		"go_memstats_alloc_bytes",
+		"go_gc_duration_seconds",
+		"process_cpu_seconds_total",
+		"process_resident_memory_bytes",
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("scrape missing %q\n---\n%s", want, body)
+		}
+	}
+}

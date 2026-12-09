@@ -332,6 +332,21 @@ Recorded series:
 | `omnigo_provider_quota_remaining_ratio` | gauge | `gen_ai_system`, `account`, `window` |
 | `omnigo_provider_quota_status` | gauge | `gen_ai_system`, `account` |
 
+The process's own runtime series come from the standard Prometheus Go and
+process collectors, so memory, CPU, and garbage collection are on the same
+scrape:
+
+| Metric | Type | Meaning |
+| ------ | ---- | ------- |
+| `go_memstats_alloc_bytes`, `go_memstats_heap_*`, `go_memstats_stack_*`, `go_memstats_sys_bytes` | gauge | Heap, stack, and total memory in use |
+| `go_memstats_alloc_bytes_total`, `go_memstats_mallocs_total`, `go_memstats_frees_total` | counter | Allocation volume and count |
+| `go_gc_duration_seconds` | summary | Garbage collection pause quantiles |
+| `go_memstats_last_gc_time_seconds`, `go_memstats_next_gc_bytes` | gauge | Last collection time and the next collection target |
+| `go_goroutines` | gauge | Live goroutines |
+| `process_cpu_seconds_total` | counter | CPU time consumed, in seconds |
+| `process_resident_memory_bytes`, `process_virtual_memory_bytes` | gauge | Process memory as the OS reports it |
+| `process_max_fds`, `process_open_fds` | gauge | File descriptor limit and usage |
+
 Every label is bounded, because a client able to mint one label value per
 request can grow series without limit:
 
