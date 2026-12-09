@@ -21,6 +21,7 @@ import (
 	"github.com/ac-kurniawan/omnigo/internal/provider"
 	"github.com/ac-kurniawan/omnigo/internal/quota"
 	prom "github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/collectors"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"go.opentelemetry.io/otel/attribute"
 	promexp "go.opentelemetry.io/otel/exporters/prometheus"
@@ -99,6 +100,12 @@ type Metrics struct {
 // reload takes effect without a restart.
 func New(enabled func() bool, version string) (*Metrics, error) {
 	registry := prom.NewRegistry()
+	// Runtime and process collectors publish memory, CPU, and garbage
+	// collection series for this process, as a stock Prometheus Go client does.
+	registry.MustRegister(
+		collectors.NewGoCollector(),
+		collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}),
+	)
 	exporter, err := promexp.New(promexp.WithRegisterer(registry))
 	if err != nil {
 		return nil, err
