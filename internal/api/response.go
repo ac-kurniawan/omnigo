@@ -105,11 +105,46 @@ func sseContentEvent(event string, data []byte) bool {
 	if !json.Valid(payload) {
 		return false
 	}
+	// Cheap prefilter: a reply needs a content/tool key somewhere in the
+	// payload. Frames carrying none of those keys (bare usage/ping shapes)
+	// skip the generic decode. Reasoning frames still carry
+	// choices/delta keys, so they decode as before — the prefilter only
+	// shortcuts key-less frames. `\u` escapes can disguise a key from
+	// substring search, so escaped payloads always decode.
+	if !bytes.Contains(payload, []byte(`\u`)) && !ssePayloadMayReply(payload) {
+		return false
+	}
 	var decoded any
 	if err := json.Unmarshal(payload, &decoded); err != nil {
 		return false
 	}
 	return sseReplyPayload(decoded)
+}
+
+// ssePayloadMayReply reports whether payload textually contains any key
+// sseReplyPayload could match on. False positives only cost a decode;
+// false negatives would misclassify, so the set mirrors sseReplyPayload
+// and sseToolCall exactly.
+func ssePayloadMayReply(payload []byte) bool {
+	for _, key := range sseReplyKeys {
+		if bytes.Contains(payload, key) {
+			return true
+		}
+	}
+	return false
+}
+
+var sseReplyKeys = [][]byte{
+	[]byte(`"content"`),
+	[]byte(`"tool_calls"`),
+	[]byte(`"tool_use"`),
+	[]byte(`"function_call"`),
+	[]byte(`"choices"`),
+	[]byte(`"candidates"`),
+	[]byte(`"delta"`),
+	[]byte(`"message"`),
+	[]byte(`"output"`),
+	[]byte(`"parts"`),
 }
 
 // sseReplyPayload reports whether a decoded SSE payload carries assistant text

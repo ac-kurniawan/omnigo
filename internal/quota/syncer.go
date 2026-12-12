@@ -147,21 +147,47 @@ func (s *Syncer) Run(ctx context.Context) {
 	}
 }
 
+// pollWorkers bounds concurrent quota fetches in one cycle: enough to stop
+// slow upstreams serializing the whole cycle, few enough not to stampede
+// a single provider's endpoint with every account at once.
+const pollWorkers = 8
+
 // PollOnce performs a single pass over every target. It is exported so the
 // dashboard's manual Refresh can reuse the exact same logic.
 func (s *Syncer) PollOnce(ctx context.Context) {
 	if s.targets == nil || s.fetch == nil {
 		return
 	}
-	for _, target := range s.targets() {
-		if ctx.Err() != nil {
-			return
-		}
-		if s.backingOff(target) {
-			continue
-		}
-		s.pollTarget(ctx, target)
+	targets := s.targets()
+	var wg sync.WaitGroup
+	jobs := make(chan Target)
+	workers := pollWorkers
+	if len(targets) < workers {
+		workers = len(targets)
 	}
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for target := range jobs {
+				if ctx.Err() != nil {
+					continue
+				}
+				if s.backingOff(target) {
+					continue
+				}
+				s.pollTarget(ctx, target)
+			}
+		}()
+	}
+	for _, target := range targets {
+		if ctx.Err() != nil {
+			break
+		}
+		jobs <- target
+	}
+	close(jobs)
+	wg.Wait()
 }
 
 func (s *Syncer) pollTarget(ctx context.Context, target Target) {

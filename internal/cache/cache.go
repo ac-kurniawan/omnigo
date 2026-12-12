@@ -1,6 +1,7 @@
 package cache
 
 import (
+	"container/list"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -25,16 +26,21 @@ type CacheBackend interface {
 }
 
 type item struct {
+	key       string
 	val       []byte
 	expiresAt time.Time
-	key       string
+	elem      *list.Element
 }
 
+// LRUCache stores immutable response bodies. Set copies the value in and
+// Get returns the stored slice directly (no copy): callers must not mutate
+// the returned bytes. Ordering is a doubly linked list so Get/Set/Delete
+// and eviction are O(1) regardless of capacity.
 type LRUCache struct {
 	mu       sync.Mutex
 	capacity int
 	items    map[string]*item
-	order    []string
+	order    *list.List // front = least recently used; elements hold *item
 }
 
 func NewLRUCache(capacity int) *LRUCache {
@@ -43,8 +49,8 @@ func NewLRUCache(capacity int) *LRUCache {
 	}
 	return &LRUCache{
 		capacity: capacity,
-		items:    make(map[string]*item),
-		order:    make([]string, 0, capacity),
+		items:    make(map[string]*item, capacity),
+		order:    list.New(),
 	}
 }
 
@@ -58,18 +64,12 @@ func (c *LRUCache) Get(ctx context.Context, key string) ([]byte, error) {
 	}
 
 	if time.Now().After(it.expiresAt) {
-		delete(c.items, key)
-		c.removeOrder(key)
+		c.removeLocked(it)
 		return nil, ErrExpired
 	}
 
-	// Move to back (most recently used)
-	c.removeOrder(key)
-	c.order = append(c.order, key)
-
-	res := make([]byte, len(it.val))
-	copy(res, it.val)
-	return res, nil
+	c.order.MoveToBack(it.elem)
+	return it.val, nil
 }
 
 func (c *LRUCache) Set(ctx context.Context, key string, val []byte, ttl time.Duration) error {
@@ -77,53 +77,50 @@ func (c *LRUCache) Set(ctx context.Context, key string, val []byte, ttl time.Dur
 	defer c.mu.Unlock()
 
 	if it, ok := c.items[key]; ok {
-		it.val = val
+		copied := make([]byte, len(val))
+		copy(copied, val)
+		it.val = copied
 		it.expiresAt = time.Now().Add(ttl)
-		c.removeOrder(key)
-		c.order = append(c.order, key)
+		c.order.MoveToBack(it.elem)
 		return nil
 	}
 
-	for len(c.items) >= c.capacity && len(c.order) > 0 {
-		oldest := c.order[0]
-		delete(c.items, oldest)
-		c.order = c.order[1:]
+	for len(c.items) >= c.capacity {
+		front := c.order.Front()
+		if front == nil {
+			break
+		}
+		c.removeLocked(front.Value.(*item))
 	}
 
 	copied := make([]byte, len(val))
 	copy(copied, val)
-	c.items[key] = &item{
-		val:       copied,
-		expiresAt: time.Now().Add(ttl),
-		key:       key,
-	}
-	c.order = append(c.order, key)
+	it := &item{key: key, val: copied, expiresAt: time.Now().Add(ttl)}
+	it.elem = c.order.PushBack(it)
+	c.items[key] = it
 	return nil
 }
 
 func (c *LRUCache) Delete(ctx context.Context, key string) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	delete(c.items, key)
-	c.removeOrder(key)
+	if it, ok := c.items[key]; ok {
+		c.removeLocked(it)
+	}
 	return nil
 }
 
 func (c *LRUCache) Close() error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.items = make(map[string]*item)
-	c.order = nil
+	c.items = make(map[string]*item, c.capacity)
+	c.order.Init()
 	return nil
 }
 
-func (c *LRUCache) removeOrder(key string) {
-	for i, k := range c.order {
-		if k == key {
-			c.order = append(c.order[:i], c.order[i+1:]...)
-			break
-		}
-	}
+func (c *LRUCache) removeLocked(it *item) {
+	delete(c.items, it.key)
+	c.order.Remove(it.elem)
 }
 
 type CanonicalKeyPayload struct {
