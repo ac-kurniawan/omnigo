@@ -2,6 +2,7 @@ package provider
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -9,7 +10,7 @@ import (
 	"fmt"
 	"io"
 	"strconv"
-	"strings"
+	"sync"
 	"time"
 )
 
@@ -30,54 +31,73 @@ const MaxSSELine = 50 * 1024 * 1024
 //
 // A translator that re-frames an upstream stream uses this so framing behaves
 // the same on every wire.
+//
+// The data slice handed to consume aliases a reused buffer: consume must
+// finish with it (decode/copy) before returning and must not retain it.
+var sseLineBufferPool = sync.Pool{
+	New: func() any {
+		buf := make([]byte, 0, 64*1024)
+		return &buf
+	},
+}
+
+var sseDoneBytes = []byte(sseDoneSentinel)
+
 func ReadSSE(ctx context.Context, reader io.Reader, label string, consume func(eventType string, data []byte) error) error {
+	bufp := sseLineBufferPool.Get().(*[]byte)
+	defer func() {
+		// Pooled buffers outlive the stream; drop scanned upstream text.
+		clear((*bufp)[:cap(*bufp)])
+		sseLineBufferPool.Put(bufp)
+	}()
 	scanner := bufio.NewScanner(reader)
-	scanner.Buffer(make([]byte, 64*1024), MaxSSELine)
+	scanner.Buffer((*bufp)[:0], MaxSSELine)
 	var eventType string
-	var data strings.Builder
+	var data []byte
 	flush := func() error {
 		// A whitespace-only data field is a keepalive, not a payload: upstreams
 		// send bare "data:" lines to hold the connection open, and handing that
 		// to a decoder would fail the whole stream as malformed.
-		if strings.TrimSpace(data.String()) == "" {
-			data.Reset()
+		trimmed := bytes.TrimSpace(data)
+		if len(trimmed) == 0 || bytes.Equal(trimmed, sseDoneBytes) {
+			data = data[:0]
 			eventType = ""
 			return nil
 		}
-		payload := data.String()
+		// Payload bytes reach the decoder untouched (only the blank/[DONE]
+		// checks use the trimmed view). Capture before resetting the
+		// accumulator; consume decodes synchronously per its contract.
+		payload := data
 		typeName := eventType
-		data.Reset()
+		data = data[:0]
 		eventType = ""
-		if strings.TrimSpace(payload) == sseDoneSentinel {
-			return nil
-		}
-		return consume(typeName, []byte(payload))
+		return consume(typeName, payload)
 	}
 	for scanner.Scan() {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		line := scanner.Text()
-		if line == "" {
+		line := scanner.Bytes()
+		if len(line) == 0 {
 			if err := flush(); err != nil {
 				return err
 			}
 			continue
 		}
-		if strings.HasPrefix(line, ":") {
+		if line[0] == ':' {
 			continue
 		}
-		field, value, _ := strings.Cut(line, ":")
-		switch field {
+		field, value, _ := bytes.Cut(line, []byte(":"))
+		switch string(field) {
 		case "event":
-			eventType = strings.TrimSpace(value)
+			eventType = string(bytes.TrimSpace(value))
 		case "data":
-			if data.Len() > 0 {
-				data.WriteByte('\n')
+			if len(data) > 0 {
+				data = append(data, '\n')
 			}
 			// The protocol removes exactly one space after the colon; the rest
 			// of the line is payload and reaches the decoder untouched.
-			data.WriteString(strings.TrimPrefix(value, " "))
+			data = append(data, bytes.TrimPrefix(value, []byte(" "))...)
 		}
 	}
 	if err := scanner.Err(); err != nil {

@@ -2,11 +2,15 @@ package api
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"log"
 	"sort"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/ac-kurniawan/omnigo/internal/config"
 	"github.com/ac-kurniawan/omnigo/internal/provider"
@@ -184,6 +188,11 @@ func logDecision(comboName string, decision smartDecision) {
 
 // systemOneDecider asks a System One model which route fits. It supports two
 // ways of putting the question, chosen by the combo's decision mode.
+//
+// Identical state+routes repeats are served from a short-lived cache: the
+// decision is an upstream round-trip serially before dispatch, so a burst of
+// same-task requests (retries, agent loops) pays it once. Only successful
+// verdicts are cached; failures and low-confidence answers always re-ask.
 type systemOneDecider struct {
 	client      *systemone.Client
 	mode        string
@@ -191,6 +200,106 @@ type systemOneDecider struct {
 	minConf     float64
 	weights     map[string]float64
 	questionIDs map[string]string
+
+	ask  func(ctx context.Context, state string, questions []systemone.Question) (map[string]systemone.Answer, error)
+	now  func() time.Time
+	mu   sync.Mutex
+	hits map[string]smartCacheEntry
+}
+
+type smartCacheEntry struct {
+	verdict smartVerdict
+	expires time.Time
+}
+
+const (
+	smartDecisionCacheTTL   = 60 * time.Second
+	smartDecisionCacheLimit = 1024
+)
+
+// smartDecisionKey identifies a cached verdict: everything that shapes the
+// answer — mode, question, confidence floor, weights, the route set
+// (name+criteria+destination, order-free), and the state itself.
+func (d *systemOneDecider) smartDecisionKey(state string, routes []config.SmartRoute) string {
+	h := sha256.New()
+	ioWriteString := func(s string) { _, _ = h.Write([]byte(s)) }
+	ioWriteString(d.mode)
+	ioWriteString("\x00")
+	ioWriteString(d.question)
+	ioWriteString("\x00")
+	ioWriteString(fmt.Sprintf("%g", d.minConf))
+	weightNames := make([]string, 0, len(d.weights))
+	for name := range d.weights {
+		weightNames = append(weightNames, name)
+	}
+	sort.Strings(weightNames)
+	for _, name := range weightNames {
+		ioWriteString("\x00")
+		ioWriteString(name)
+		ioWriteString("=")
+		ioWriteString(fmt.Sprintf("%g", d.weights[name]))
+	}
+	for _, route := range sortRoutesByName(routes) {
+		ioWriteString("\x00")
+		ioWriteString(route.Name)
+		ioWriteString("\x00")
+		ioWriteString(route.Criteria)
+		ioWriteString("\x00")
+		ioWriteString(route.Destination)
+	}
+	ioWriteString("\x00\x00")
+	ioWriteString(state)
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+func (d *systemOneDecider) cachedVerdict(key string) (smartVerdict, bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	entry, ok := d.hits[key]
+	if !ok {
+		return smartVerdict{}, false
+	}
+	if d.currentTime().After(entry.expires) {
+		delete(d.hits, key)
+		return smartVerdict{}, false
+	}
+	return entry.verdict, true
+}
+
+func (d *systemOneDecider) storeVerdict(key string, verdict smartVerdict) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.hits == nil {
+		d.hits = make(map[string]smartCacheEntry)
+	}
+	if len(d.hits) >= smartDecisionCacheLimit {
+		// Full: drop expired entries first; if still full, skip storing
+		// rather than evicting a live verdict for one new state.
+		now := d.currentTime()
+		for k, e := range d.hits {
+			if now.After(e.expires) {
+				delete(d.hits, k)
+			}
+		}
+		if len(d.hits) >= smartDecisionCacheLimit {
+			return
+		}
+	}
+	d.hits[key] = smartCacheEntry{verdict: verdict, expires: d.currentTime().Add(smartDecisionCacheTTL)}
+}
+
+func (d *systemOneDecider) currentTime() time.Time {
+	if d.now != nil {
+		return d.now()
+	}
+	return time.Now()
+}
+
+func (d *systemOneDecider) askFn() func(ctx context.Context, state string, questions []systemone.Question) (map[string]systemone.Answer, error) {
+	if d.ask != nil {
+		return d.ask
+	}
+	return d.client.Ask
 }
 
 // newSystemOneDecider builds a decider backed by a System One model.
@@ -206,13 +315,27 @@ func newSystemOneDecider(client *systemone.Client, decision config.SmartDecision
 
 // Decide implements smartDecider.
 func (d *systemOneDecider) Decide(ctx context.Context, state string, routes []config.SmartRoute) (smartVerdict, error) {
-	if d.client == nil {
+	if d.client == nil && d.ask == nil {
 		return smartVerdict{}, systemone.ErrNoAPIKey
 	}
-	if d.mode == config.DecisionModeFanout {
-		return d.decideFanout(ctx, state, routes)
+	key := d.smartDecisionKey(state, routes)
+	if verdict, ok := d.cachedVerdict(key); ok {
+		return verdict, nil
 	}
-	return d.decideChoice(ctx, state, routes)
+	var (
+		verdict smartVerdict
+		err     error
+	)
+	if d.mode == config.DecisionModeFanout {
+		verdict, err = d.decideFanout(ctx, state, routes)
+	} else {
+		verdict, err = d.decideChoice(ctx, state, routes)
+	}
+	if err != nil {
+		return smartVerdict{}, err
+	}
+	d.storeVerdict(key, verdict)
+	return verdict, nil
 }
 
 // decideChoice asks one choice question whose options are the routes and takes
@@ -222,7 +345,7 @@ func (d *systemOneDecider) decideChoice(ctx context.Context, state string, route
 	for _, route := range routes {
 		criteria[route.Name] = route.Criteria
 	}
-	answers, err := d.client.Ask(ctx, state, []systemone.Question{{
+	answers, err := d.askFn()(ctx, state, []systemone.Question{{
 		ID:           smartQuestionID,
 		Type:         systemone.TypeChoice,
 		Instructions: d.question,
@@ -263,7 +386,7 @@ func (d *systemOneDecider) decideFanout(ctx context.Context, state string, route
 		})
 		byID[id] = route.Name
 	}
-	answers, err := d.client.Ask(ctx, state, questions)
+	answers, err := d.askFn()(ctx, state, questions)
 	if err != nil {
 		return smartVerdict{}, err
 	}
