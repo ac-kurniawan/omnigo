@@ -39,7 +39,7 @@ type Provider struct {
 	streamTimeout time.Duration
 	store         provider.CredStore
 	pool          provider.AccountPool
-	tokens        sync.Map
+	tokens        *sync.Map
 	quotaMu       sync.RWMutex
 	quotaObserver func(quota.AccountSnapshot)
 	capturedQuota map[string]quota.AccountSnapshot
@@ -91,10 +91,11 @@ func New(cfg provider.Config, store provider.CredStore) provider.Provider {
 	if timeout <= 0 {
 		timeout = 60 * time.Second
 	}
-	if cfg.Transport != nil {
-		SetHTTPTransport(cfg.Transport)
-	}
 	client := &http.Client{Timeout: timeout, Transport: cfg.Transport}
+	tokens := cfg.TokenManagers
+	if tokens == nil {
+		tokens = &sync.Map{}
+	}
 	return &Provider{
 		name:          cfg.Name,
 		responsesURL:  responsesURL,
@@ -105,6 +106,7 @@ func New(cfg provider.Config, store provider.CredStore) provider.Provider {
 		idle:          timeout,
 		streamTimeout: cfg.StreamTimeout,
 		store:         store,
+		tokens:        tokens,
 		capturedQuota: make(map[string]quota.AccountSnapshot),
 	}
 }
@@ -371,9 +373,11 @@ func (p *Provider) chatWithAccount(ctx context.Context, req provider.ChatRequest
 }
 
 func (p *Provider) tokenManager(account provider.Credentials) *TokenManager {
-	key := account.Identity()
-	if key == "" {
-		key = account.AccessToken
+	var key string
+	if identity := account.Identity(); identity != "" {
+		key = p.name + "\x00" + identity
+	} else {
+		key = p.name + "\x00legacy\x00" + account.AccessToken
 	}
 	manager, _ := p.tokens.LoadOrStore(key, NewTokenManager(provider.ScopedStore(p.store, account)))
 	return manager.(*TokenManager)

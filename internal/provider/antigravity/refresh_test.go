@@ -3,6 +3,7 @@ package antigravity
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -63,7 +64,7 @@ func TestRefreshOmitsScopeAndPersistsRotation(t *testing.T) {
 		ProjectID:    "proj-1",
 		ExpiresAt:    time.Now().Add(time.Minute),
 	}}
-	manager := NewTokenManager(store)
+	manager := NewTokenManager(store, "")
 	creds, err := manager.EnsureFreshToken(context.Background())
 	if err != nil {
 		t.Fatal(err)
@@ -100,7 +101,7 @@ func TestParallelRefreshUsesOneUpstreamRequest(t *testing.T) {
 		RefreshToken: "rt-old",
 		ExpiresAt:    time.Now().Add(time.Minute),
 	}}
-	manager := NewTokenManager(store)
+	manager := NewTokenManager(store, "")
 
 	const workers = 10
 	start := make(chan struct{})
@@ -160,7 +161,7 @@ func TestForceRefreshSerializesAndSkipsChangedCredentials(t *testing.T) {
 		RefreshToken: "rt-old",
 		ExpiresAt:    time.Now().Add(time.Hour),
 	}}
-	manager := NewTokenManager(store)
+	manager := NewTokenManager(store, "")
 
 	const workers = 6
 	start := make(chan struct{})
@@ -220,7 +221,7 @@ func TestUnrecoverableRefreshFastFailsUntilCredentialsChange(t *testing.T) {
 		RefreshToken: "refresh-old",
 		ExpiresAt:    time.Now().Add(time.Minute),
 	}}
-	manager := NewTokenManager(store)
+	manager := NewTokenManager(store, "")
 	for range 2 {
 		_, err := manager.EnsureFreshToken(context.Background())
 		if err == nil || err.Error() != "antigravity: re-authentication required; use Connect Google" {
@@ -269,7 +270,7 @@ func TestRefreshTokenReusedRequiresReauthentication(t *testing.T) {
 	defer server.Close()
 	tokenURL = server.URL
 
-	manager := NewTokenManager(&testMemoryCredStore{creds: provider.Credentials{RefreshToken: "dead"}})
+	manager := NewTokenManager(&testMemoryCredStore{creds: provider.Credentials{RefreshToken: "dead"}}, "")
 	_, err := manager.EnsureFreshToken(context.Background())
 	if err == nil || err.Error() != "antigravity: re-authentication required; use Connect Google" {
 		t.Fatalf("error = %v", err)
@@ -429,5 +430,118 @@ func TestChatUnrecoverableRefreshFastFails(t *testing.T) {
 	}
 	if refreshCalls.Load() != 1 {
 		t.Fatalf("refresh calls = %d, want 1", refreshCalls.Load())
+	}
+}
+
+type failFirstPutStore struct {
+	inner *testMemoryCredStore
+	calls atomic.Int32
+}
+
+func (s *failFirstPutStore) Get() provider.Credentials { return s.inner.Get() }
+func (s *failFirstPutStore) Put(c provider.Credentials) error {
+	if s.calls.Add(1) == 1 {
+		return errors.New("disk full")
+	}
+	return s.inner.Put(c)
+}
+
+// A rotated pair whose persistence failed must be retried from memory on the
+// next call, without spending the superseded refresh token upstream again.
+func TestPendingRotationRetriesPersistWithoutSecondRefresh(t *testing.T) {
+	oldURL := tokenURL
+	t.Cleanup(func() { tokenURL = oldURL })
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"access_token":  "at-new",
+			"refresh_token": "rt-rotated",
+			"expires_in":    3600,
+		})
+	}))
+	defer server.Close()
+	tokenURL = server.URL
+
+	inner := &testMemoryCredStore{creds: provider.Credentials{
+		AccessToken: "at-old", RefreshToken: "rt-old", ProjectID: "proj-1", ExpiresAt: time.Now().Add(time.Minute),
+	}}
+	manager := NewTokenManager(&failFirstPutStore{inner: inner}, server.URL)
+
+	creds, err := manager.EnsureFreshToken(context.Background())
+	if err == nil {
+		t.Fatal("first call should report the persistence failure")
+	}
+	if creds.AccessToken != "at-new" || creds.RefreshToken != "rt-rotated" {
+		t.Fatalf("creds = %+v", creds)
+	}
+
+	creds, err = manager.EnsureFreshToken(context.Background())
+	if err != nil {
+		t.Fatalf("second call: %v", err)
+	}
+	if creds.AccessToken != "at-new" {
+		t.Fatalf("creds = %+v", creds)
+	}
+	if inner.Get().RefreshToken != "rt-rotated" {
+		t.Fatalf("pending rotation not persisted: %+v", inner.Get())
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("upstream refresh calls = %d, want 1", calls.Load())
+	}
+}
+
+// When the store moved on to a fresh login, a pending rotation must be
+// discarded instead of clobbering it: the next refresh spends the fresh
+// login's refresh token, not the superseded one.
+func TestPendingRotationDiscardedWhenStoreMovedOn(t *testing.T) {
+	oldURL := tokenURL
+	t.Cleanup(func() { tokenURL = oldURL })
+	var calls atomic.Int32
+	var lastRefresh atomic.Value
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		_ = r.ParseForm()
+		lastRefresh.Store(r.Form.Get("refresh_token"))
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"access_token":  "at-new",
+			"refresh_token": "rt-rotated",
+			"expires_in":    3600,
+		})
+	}))
+	defer server.Close()
+	tokenURL = server.URL
+
+	inner := &testMemoryCredStore{creds: provider.Credentials{
+		AccessToken: "at-old", RefreshToken: "rt-old", ProjectID: "proj-1", ExpiresAt: time.Now().Add(time.Minute),
+	}}
+	manager := NewTokenManager(&failFirstPutStore{inner: inner}, server.URL)
+	if _, err := manager.EnsureFreshToken(context.Background()); err == nil {
+		t.Fatal("expected persistence failure")
+	}
+
+	// Fresh login with an already-expired token so the call enters
+	// refresh() and its pending check, not the freshness shortcut.
+	fresh := provider.Credentials{
+		AccessToken: "at-fresh", RefreshToken: "rt-fresh", ProjectID: "proj-1",
+		ExpiresAt: time.Now().Add(-time.Minute),
+	}
+	inner.creds = fresh
+
+	creds, err := manager.EnsureFreshToken(context.Background())
+	if err != nil {
+		t.Fatalf("EnsureFreshToken: %v", err)
+	}
+	if got := lastRefresh.Load(); got != "rt-fresh" {
+		t.Fatalf("second refresh spent %v, want rt-fresh (pending discarded)", got)
+	}
+	if creds.AccessToken != "at-new" || creds.RefreshToken != "rt-rotated" {
+		t.Fatalf("creds = %+v, want the fresh login's rotation", creds)
+	}
+	if inner.Get().AccessToken != "at-new" {
+		t.Fatalf("store = %+v, want the fresh login's rotation persisted", inner.Get())
+	}
+	if calls.Load() != 2 {
+		t.Fatalf("upstream refresh calls = %d, want 2", calls.Load())
 	}
 }

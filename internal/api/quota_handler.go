@@ -46,8 +46,12 @@ func handleRefreshQuota(getCfg func() *config.Config, registry *providerRegistry
 		if snapshot.Identity == "" {
 			snapshot.Identity = identity
 		}
-		if cache != nil {
-			cache.Put(snapshot)
+		if cache != nil && !cache.Put(snapshot) {
+			// A fresher observation is already cached; answer with it
+			// instead of echoing the stale snapshot just fetched.
+			if retained, ok := cache.Get(snapshot.Provider, snapshot.Identity); ok {
+				snapshot = retained
+			}
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(snapshot)

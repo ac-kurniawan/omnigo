@@ -404,3 +404,33 @@ func TestUpdateServerTimeouts(t *testing.T) {
 		t.Fatalf("rejected server timeout was stored: %+v", cfg.Server)
 	}
 }
+
+// A credential-removal write failure must surface as 500, not a success page.
+func TestDeleteProviderReturns500WhenVaultWriteFails(t *testing.T) {
+	dir := t.TempDir()
+	key := make([]byte, 32)
+	for i := range key {
+		key[i] = 7
+	}
+	// Vault path lives in a nonexistent subdirectory so the atomic temp
+	// creation fails before any existing file is touched.
+	vaultPath := filepath.Join(dir, "missing", "auth.yaml")
+	store, err := vault.NewStore(vaultPath, key)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	cfg := &config.Config{
+		Server:    config.Server{Host: "127.0.0.1", Port: 8080},
+		Providers: []config.Provider{{Name: "openai", Type: "openai", BaseURL: "https://x", Models: []string{"gpt-4o"}}},
+	}
+	s := newServer(func() *config.Config { return cfg }, store, nil)
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /providers/{name}/delete", s.deleteProvider)
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest("POST", "/providers/openai/delete", nil)
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("status = %d, want 500; body=%s", rec.Code, rec.Body.String())
+	}
+}

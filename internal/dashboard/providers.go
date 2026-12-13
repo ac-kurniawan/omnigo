@@ -162,11 +162,14 @@ func (s *Server) deleteProvider(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	_ = s.store.Update(func(v *vault.Vault) error {
+	if err := s.store.Update(func(v *vault.Vault) error {
 		delete(v.ProviderSecrets, name)
 		delete(v.ProviderAccounts, name)
 		return nil
-	})
+	}); err != nil {
+		http.Error(w, "failed to remove provider credentials", http.StatusInternalServerError)
+		return
+	}
 
 	if r.Header.Get("HX-Request") != "true" {
 		http.Redirect(w, r, "/", http.StatusSeeOther)

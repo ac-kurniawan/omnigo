@@ -64,6 +64,15 @@ func (s *Store) Update(fn func(*Vault) error) error {
 	return nil
 }
 
+// Swap replaces the live snapshot with an immutable one already loaded by the
+// caller. It exists so a config reload can publish config and vault together
+// only after every read has succeeded.
+func (s *Store) Swap(v *Vault) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.v = v
+}
+
 // Reload re-reads the file from disk and swaps it in.
 func (s *Store) Reload() error {
 	s.mu.Lock()

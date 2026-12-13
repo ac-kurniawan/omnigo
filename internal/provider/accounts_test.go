@@ -332,3 +332,92 @@ func TestMarkQuotaDrainedCoolsOnlyNamedModel(t *testing.T) {
 		t.Fatalf("claude accounts = %+v, err = %v; want the other model still available", claude, err)
 	}
 }
+
+// A scoped store must not resurrect an account that was deleted (or replaced
+// via re-authentication) after the TokenManager captured it.
+func TestScopedStoreDoesNotResurrectRemovedAccount(t *testing.T) {
+	acct := Credentials{UserID: "user-1", AccountID: "ws-1", AccessToken: "at-old", RefreshToken: "rt-old"}
+	store := &accountTestStore{accounts: []Credentials{acct}}
+	scoped := ScopedStore(store, acct)
+	if got := scoped.Get(); got.AccessToken != "at-old" {
+		t.Fatalf("Get = %+v, want captured account", got)
+	}
+
+	// Account deleted from the vault.
+	store.accounts = nil
+	if got := scoped.Get(); got != (Credentials{}) {
+		t.Fatalf("Get after deletion = %+v, want empty", got)
+	}
+
+	// Re-authentication under a new identity leaves the old scope empty.
+	store.accounts = []Credentials{{UserID: "user-2", AccountID: "ws-2", AccessToken: "at-new", RefreshToken: "rt-new"}}
+	if got := scoped.Get(); got != (Credentials{}) {
+		t.Fatalf("Get after replacement = %+v, want empty", got)
+	}
+}
+
+func TestScopedStoreLegacyAccountOnlyWhileRefreshMatches(t *testing.T) {
+	acct := Credentials{AccessToken: "at-old", RefreshToken: "rt-old"}
+	store := &accountTestStore{accounts: []Credentials{acct}}
+	scoped := ScopedStore(store, acct)
+	if got := scoped.Get(); got.AccessToken != "at-old" {
+		t.Fatalf("Get = %+v, want captured account", got)
+	}
+	// Stored refresh token rotated by a re-login: the scope is stale.
+	store.accounts = []Credentials{{AccessToken: "at-new", RefreshToken: "rt-new"}}
+	if got := scoped.Get(); got != (Credentials{}) {
+		t.Fatalf("Get after refresh-token change = %+v, want empty", got)
+	}
+}
+
+// Legacy (identity-less) scoped matching: access-token-only accounts match by
+// access token, replaced credentials match nothing, and an empty captured
+// credential never matches a populated one.
+func TestScopedStoreLegacyMatchingTable(t *testing.T) {
+	cases := []struct {
+		name     string
+		captured Credentials
+		stored   []Credentials
+		want     string // want access token, "" means empty
+	}{
+		{
+			name:     "access token only matches",
+			captured: Credentials{AccessToken: "at-1"},
+			stored:   []Credentials{{AccessToken: "at-1"}},
+			want:     "at-1",
+		},
+		{
+			name:     "access token replaced",
+			captured: Credentials{AccessToken: "at-1"},
+			stored:   []Credentials{{AccessToken: "at-2"}},
+			want:     "",
+		},
+		{
+			name:     "empty captured never matches populated",
+			captured: Credentials{},
+			stored:   []Credentials{{AccessToken: "at-9", RefreshToken: "rt-9"}},
+			want:     "",
+		},
+		{
+			name:     "empty refresh stored does not match populated refresh capture",
+			captured: Credentials{AccessToken: "at-1", RefreshToken: "rt-1"},
+			stored:   []Credentials{{AccessToken: "at-2"}},
+			want:     "",
+		},
+		{
+			name:     "refresh match wins over different access token",
+			captured: Credentials{AccessToken: "at-1", RefreshToken: "rt-1"},
+			stored:   []Credentials{{AccessToken: "at-2", RefreshToken: "rt-1"}},
+			want:     "at-2",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			store := &accountTestStore{accounts: append([]Credentials(nil), tc.stored...)}
+			scoped := ScopedStore(store, tc.captured)
+			if got := scoped.Get().AccessToken; got != tc.want {
+				t.Fatalf("Get access = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}

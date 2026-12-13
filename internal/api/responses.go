@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"strings"
@@ -132,10 +133,29 @@ type responsesTx struct {
 	failure error
 	// collected is the body of a non-streaming attempt.
 	collected []byte
+	// started reports that the created/in_progress events went out.
+	started bool
+	// textPosition is the output position of the message item, or -1.
+	textPosition int
+	// nextPosition allocates output positions in first-appearance order
+	// across text and tool items.
+	nextPosition int
+	tools        map[int]*responseToolCall
+	toolOrder    []*responseToolCall
+}
+
+// responseToolCall accumulates one upstream tool call across its fragments.
+type responseToolCall struct {
+	index     int // upstream tool_calls index
+	id        string
+	itemID    string
+	name      string
+	arguments strings.Builder
+	position  int
 }
 
 func newResponsesTx(dst http.ResponseWriter, model string) *responsesTx {
-	return &responsesTx{dst: dst, model: model, id: "resp_" + randomHex(12), created: time.Now().Unix(), seq: 1}
+	return &responsesTx{dst: dst, model: model, id: "resp_" + randomHex(12), created: time.Now().Unix(), seq: 1, textPosition: -1, tools: map[int]*responseToolCall{}}
 }
 
 // attempt returns the writer the provider writes into. A streaming attempt is
@@ -187,19 +207,56 @@ func (t *responsesTx) finished() {
 		t.endStream()
 		return
 	}
+	t.emitItemDones()
+	t.emit("response.completed", map[string]any{"type": "response.completed", "response": t.object("completed")})
+	t.endStream()
+}
+
+// emitItemDones closes every output item in output-position order: the text
+// lifecycle for the message item, the arguments lifecycle for tool calls.
+func (t *responsesTx) emitItemDones() {
+	if t.nextPosition == 0 {
+		t.emitTextDones(0)
+		return
+	}
+	for pos := range t.nextPosition {
+		if pos == t.textPosition {
+			t.emitTextDones(pos)
+		}
+		for _, call := range t.toolOrder {
+			if call.position != pos {
+				continue
+			}
+			t.emit("response.function_call_arguments.done", map[string]any{
+				"type": "response.function_call_arguments.done", "item_id": call.itemID,
+				"output_index": pos, "arguments": call.arguments.String(),
+			})
+			t.emit("response.output_item.done", map[string]any{
+				"type": "response.output_item.done", "output_index": pos, "item": t.functionCallItem(call, "completed"),
+			})
+		}
+	}
+}
+
+func (t *responsesTx) emitTextDones(outputIndex int) {
 	t.emit("response.output_text.done", map[string]any{
-		"type": "response.output_text.done", "item_id": t.messageID(), "output_index": 0,
+		"type": "response.output_text.done", "item_id": t.messageID(), "output_index": outputIndex,
 		"content_index": 0, "text": t.text.String(),
 	})
 	t.emit("response.content_part.done", map[string]any{
-		"type": "response.content_part.done", "item_id": t.messageID(), "output_index": 0,
+		"type": "response.content_part.done", "item_id": t.messageID(), "output_index": outputIndex,
 		"content_index": 0, "part": map[string]any{"type": "output_text", "text": t.text.String(), "annotations": []any{}},
 	})
 	t.emit("response.output_item.done", map[string]any{
-		"type": "response.output_item.done", "output_index": 0, "item": t.messageItem("completed"),
+		"type": "response.output_item.done", "output_index": outputIndex, "item": t.messageItem("completed"),
 	})
-	t.emit("response.completed", map[string]any{"type": "response.completed", "response": t.object("completed")})
-	t.endStream()
+}
+
+func (t *responsesTx) functionCallItem(call *responseToolCall, status string) map[string]any {
+	return map[string]any{
+		"id": call.itemID, "type": "function_call", "call_id": call.id,
+		"name": call.name, "arguments": call.arguments.String(), "status": status,
+	}
 }
 
 // parse consumes the Chat Completions SSE bytes the provider writes and emits
@@ -228,7 +285,15 @@ func (t *responsesTx) line(line []byte) {
 	var chunk struct {
 		Choices []struct {
 			Delta struct {
-				Content string `json:"content"`
+				Content   string `json:"content"`
+				ToolCalls []struct {
+					Index    *int   `json:"index"`
+					ID       string `json:"id"`
+					Function struct {
+						Name      string `json:"name"`
+						Arguments string `json:"arguments"`
+					} `json:"function"`
+				} `json:"tool_calls"`
 			} `json:"delta"`
 			FinishReason *string `json:"finish_reason"`
 		} `json:"choices"`
@@ -243,32 +308,85 @@ func (t *responsesTx) line(line []byte) {
 		if choice.Delta.Content != "" {
 			t.delta(choice.Delta.Content)
 		}
-		// Tool-call deltas are dropped: this gateway does not synthesize
-		// function_call items, so a tool-only generation completes with an
-		// empty message instead of a corrupt one.
+		for _, call := range choice.Delta.ToolCalls {
+			t.toolDelta(call.Index, call.ID, call.Function.Name, call.Function.Arguments)
+		}
 		if choice.FinishReason != nil {
 			t.upstreamDone = true
 		}
 	}
 }
 
+// toolDelta folds one streamed tool-call fragment into its function_call
+// item, opening the item on the first fragment for its upstream index.
+func (t *responsesTx) toolDelta(index *int, id, name, arguments string) {
+	slot := 0
+	if index != nil {
+		slot = *index
+	}
+	call, ok := t.tools[slot]
+	if !ok {
+		t.ensureStarted()
+		call = &responseToolCall{index: slot, id: id, name: name, position: t.nextPosition}
+		t.nextPosition++
+		if id != "" {
+			call.itemID = id
+		} else {
+			call.itemID = fmt.Sprintf("fc_%s-%d", t.id[len("resp_"):], call.position)
+		}
+		if t.tools == nil {
+			t.tools = map[int]*responseToolCall{}
+		}
+		t.tools[slot] = call
+		t.toolOrder = append(t.toolOrder, call)
+		t.emit("response.output_item.added", map[string]any{
+			"type": "response.output_item.added", "output_index": call.position, "item": t.functionCallItem(call, "in_progress"),
+		})
+	}
+	if id != "" && call.id == "" {
+		call.id = id
+	}
+	if name != "" {
+		call.name = name
+	}
+	if arguments != "" {
+		call.arguments.WriteString(arguments)
+		t.emit("response.function_call_arguments.delta", map[string]any{
+			"type": "response.function_call_arguments.delta", "item_id": call.itemID,
+			"output_index": call.position, "delta": arguments,
+		})
+	}
+}
+
+// ensureStarted emits the created/in_progress pair on the first reply item
+// (text or tool call) and marks the transaction committed.
+func (t *responsesTx) ensureStarted() {
+	if t.started {
+		return
+	}
+	t.started = true
+	t.committed = true
+	t.emit("response.created", map[string]any{"type": "response.created", "response": t.object("in_progress")})
+	t.emit("response.in_progress", map[string]any{"type": "response.in_progress", "response": t.object("in_progress")})
+}
+
 // delta emits one text chunk and opens the message lifecycle on the first.
 func (t *responsesTx) delta(text string) {
-	if !t.committed {
-		t.committed = true
-		t.emit("response.created", map[string]any{"type": "response.created", "response": t.object("in_progress")})
-		t.emit("response.in_progress", map[string]any{"type": "response.in_progress", "response": t.object("in_progress")})
+	t.ensureStarted()
+	if t.textPosition < 0 {
+		t.textPosition = t.nextPosition
+		t.nextPosition++
 		t.emit("response.output_item.added", map[string]any{
-			"type": "response.output_item.added", "output_index": 0, "item": t.messageItem("in_progress"),
+			"type": "response.output_item.added", "output_index": t.textPosition, "item": t.messageItem("in_progress"),
 		})
 		t.emit("response.content_part.added", map[string]any{
-			"type": "response.content_part.added", "item_id": t.messageID(), "output_index": 0,
+			"type": "response.content_part.added", "item_id": t.messageID(), "output_index": t.textPosition,
 			"content_index": 0, "part": map[string]any{"type": "output_text", "text": "", "annotations": []any{}},
 		})
 	}
 	t.text.WriteString(text)
 	t.emit("response.output_text.delta", map[string]any{
-		"type": "response.output_text.delta", "item_id": t.messageID(), "output_index": 0,
+		"type": "response.output_text.delta", "item_id": t.messageID(), "output_index": t.textPosition,
 		"content_index": 0, "delta": text,
 	})
 }
@@ -311,7 +429,19 @@ func (t *responsesTx) messageItem(status string) map[string]any {
 func (t *responsesTx) object(status string) map[string]any {
 	output := []any{}
 	if status == "completed" {
-		output = append(output, t.messageItem("completed"))
+		for pos := range t.nextPosition {
+			if pos == t.textPosition {
+				output = append(output, t.messageItem("completed"))
+			}
+			for _, call := range t.toolOrder {
+				if call.position == pos {
+					output = append(output, t.functionCallItem(call, "completed"))
+				}
+			}
+		}
+		if len(output) == 0 {
+			output = append(output, t.messageItem("completed"))
+		}
 	}
 	return map[string]any{
 		"id": t.id, "object": "response", "created_at": t.created, "status": status,
@@ -339,7 +469,14 @@ func (t *responsesTx) renderObject() {
 	var chat struct {
 		Choices []struct {
 			Message struct {
-				Content any `json:"content"`
+				Content   any `json:"content"`
+				ToolCalls []struct {
+					ID       string `json:"id"`
+					Function struct {
+						Name      string `json:"name"`
+						Arguments string `json:"arguments"`
+					} `json:"function"`
+				} `json:"tool_calls"`
 			} `json:"message"`
 		} `json:"choices"`
 		Usage *struct {
@@ -358,7 +495,27 @@ func (t *responsesTx) renderObject() {
 		return
 	}
 	if len(chat.Choices) > 0 {
-		t.text.WriteString(chatText(chat.Choices[0].Message.Content))
+		text := chatText(chat.Choices[0].Message.Content)
+		t.text.WriteString(text)
+		if text != "" && t.textPosition < 0 {
+			t.textPosition = t.nextPosition
+			t.nextPosition++
+		}
+		for i, tc := range chat.Choices[0].Message.ToolCalls {
+			call := &responseToolCall{index: i, id: tc.ID, name: tc.Function.Name, position: t.nextPosition}
+			t.nextPosition++
+			if tc.ID != "" {
+				call.itemID = tc.ID
+			} else {
+				call.itemID = fmt.Sprintf("fc_%s-%d", t.id[len("resp_"):], call.position)
+			}
+			call.arguments.WriteString(tc.Function.Arguments)
+			if t.tools == nil {
+				t.tools = map[int]*responseToolCall{}
+			}
+			t.tools[i] = call
+			t.toolOrder = append(t.toolOrder, call)
+		}
 	}
 	if chat.Usage != nil {
 		t.usage = provider.TokenUsage{Present: true, InputTokens: chat.Usage.PromptTokens, OutputTokens: chat.Usage.CompletionTokens}
@@ -382,8 +539,9 @@ func (t *responsesTx) renderObject() {
 // responsesAttempt is what a provider writes into. It buffers a non-streaming
 // body until the attempt is proven good, and re-frames a stream as it arrives.
 type responsesAttempt struct {
-	tx   *responsesTx
-	body bytes.Buffer
+	tx       *responsesTx
+	body     bytes.Buffer
+	tooLarge bool
 }
 
 func (a *responsesAttempt) Header() http.Header { return a.tx.Header() }
@@ -395,29 +553,57 @@ func (a *responsesAttempt) Write(data []byte) (int, error) {
 		a.tx.parse(data)
 		return len(data), nil
 	}
+	if a.tooLarge {
+		return 0, errBufferedCompletionTooLarge
+	}
+	if a.body.Len()+len(data) > maxBufferedCompletionBytes {
+		a.body.Reset()
+		a.tooLarge = true
+		return 0, errBufferedCompletionTooLarge
+	}
 	return a.body.Write(data)
 }
 
 func (a *responsesAttempt) Flush() {}
 
 // finish keeps the combo loop's failover rules: an attempt only counts as
-// committed once a reply exists, so a tool-only or empty upstream still fails
-// over. Streaming commits with the first event.
+// finishPending processes the unterminated final line once, so content (and
+// its finish_reason) that arrived without a trailing newline still counts.
+func (t *responsesTx) finishPending() {
+	if len(t.pending) == 0 {
+		return
+	}
+	line := bytes.TrimRight(t.pending, "\r")
+	t.pending = nil
+	t.line(line)
+}
+
 func (a *responsesAttempt) finish(err error) error {
 	if a.tx.stream {
+		a.tx.finishPending()
 		if err != nil {
 			if a.tx.committed {
 				return errors.Join(errResponseCommitted, err)
 			}
 			return err
 		}
-		if !a.tx.upstreamDone {
+		// No text or tool call ever arrived: a plain failover error, even
+		// when a finish_reason did. A failed uncommitted attempt must never
+		// end in response.completed.
+		if !a.tx.committed {
 			return errors.New("upstream returned no reply")
+		}
+		if !a.tx.upstreamDone {
+			// Content is on the wire: no other target can take over.
+			return errors.Join(errResponseCommitted, errors.New("upstream returned no reply"))
 		}
 		return nil
 	}
 	if err != nil {
 		return err
+	}
+	if a.tooLarge {
+		return errBufferedCompletionTooLarge
 	}
 	if a.body.Len() == 0 {
 		return errors.New("upstream returned an empty response")

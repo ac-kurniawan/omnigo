@@ -3,6 +3,7 @@ package api
 import (
 	"fmt"
 	"net/http"
+	"sync"
 
 	"github.com/ac-kurniawan/omnigo/internal/config"
 	"github.com/ac-kurniawan/omnigo/internal/provider"
@@ -59,6 +60,13 @@ func (s credStore) PutAccount(identity string, c provider.Credentials) error {
 				return nil
 			}
 		}
+		// An identified refresh must never append an account: if the identity
+		// is gone, the credential was deleted or replaced and the write is a
+		// resurrection. The empty-identity path keeps the upsert for a first
+		// login.
+		if identity != "" {
+			return fmt.Errorf("account not found")
+		}
 		v.UpsertAccount(s.name, secretFromCredentials(c))
 		return nil
 	})
@@ -80,26 +88,31 @@ func secretFromCredentials(c provider.Credentials) vault.ProviderSecret {
 	}
 }
 
-func buildProvider(cfg config.Provider, store *vault.Store, transport http.RoundTripper, defaults config.Timeouts) (provider.Provider, error) {
+// buildProvider returns the serving provider (possibly concurrency-limited)
+// and the unwrapped concrete provider, which keeps its quota/observer/drain
+// interfaces reachable behind a limit.
+func buildProvider(cfg config.Provider, store *vault.Store, transport http.RoundTripper, defaults config.Timeouts, managers *sync.Map) (provider.Provider, provider.Provider, error) {
 	factory, ok := provider.Get(cfg.Type)
 	if !ok {
-		return nil, fmt.Errorf("unknown provider type %q", cfg.Type)
+		return nil, nil, fmt.Errorf("unknown provider type %q", cfg.Type)
 	}
-	p := factory(provider.Config{
+	unwrapped := factory(provider.Config{
 		Name:          cfg.Name,
 		BaseURL:       cfg.BaseURL,
 		Models:        cfg.Models,
 		Timeout:       cfg.ParsedTimeout(defaults.Request),
 		StreamTimeout: cfg.ParsedStreamTimeout(defaults.Stream),
 		Transport:     transport,
+		TokenManagers: managers,
 		Quota: provider.QuotaConfig{
 			MonthlyCredits: cfg.Quota.MonthlyCredits,
 			FiveHourCap:    cfg.Quota.FiveHourCap,
 			WeeklyCap:      cfg.Quota.WeeklyCap,
 		},
 	}, credStore{store: store, name: cfg.Name})
+	p := unwrapped
 	if cfg.MaxConcurrency > 0 {
 		p = provider.WithConcurrencyLimit(p, cfg.MaxConcurrency)
 	}
-	return p, nil
+	return p, unwrapped, nil
 }

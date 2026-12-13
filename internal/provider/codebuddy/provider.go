@@ -420,7 +420,7 @@ func (p *codebuddyProvider) chatWithKey(ctx context.Context, req provider.ChatRe
 		return err
 	}
 
-	client := provider.ClientFor(p.stream, p.client, true)
+	client := provider.ClientFor(p.stream, p.client, req.Stream)
 	resp, err := client.Do(httpReq)
 	if err != nil {
 		return guard.Err(fmt.Errorf("forward request to codebuddy: %w", err))
@@ -428,47 +428,114 @@ func (p *codebuddyProvider) chatWithKey(ctx context.Context, req provider.ChatRe
 	defer resp.Body.Close()
 
 	// The body is inspected only far enough to recognise a refusal: CodeBuddy
-	// signals an error code inside a 200 body, and everything else is a
-	// generation that must be forwarded chunk by chunk instead of buffered
-	// whole in this process's memory. The guard wraps the body once, for the
-	// whole response, so the sniff and the streaming copy share one idle bound.
+	// signals an error code inside a 200 body (a JSON object), while a normal
+	// generation is SSE. One bounded read decides which: a normal first frame
+	// streams immediately instead of waiting for a 64 KiB window to fill; only
+	// a JSON-looking prefix earns the wider refusal sniff. The guard wraps the
+	// body once, for the whole response, so the sniff and the streaming copy
+	// share one idle bound.
 	guarded := guard.Wrap(resp.Body)
-	head, err := io.ReadAll(io.LimitReader(guarded, maxRefusalBytes))
-	if err != nil {
-		return guard.Err(fmt.Errorf("read codebuddy response: %w", err))
+	prefix := make([]byte, 4096)
+	n, rErr := guarded.Read(prefix)
+	head := prefix[:n]
+	if n == 0 && errors.Is(rErr, io.EOF) {
+		return errors.New("codebuddy: incomplete SSE response")
 	}
-	if statusErr := parseError(resp.StatusCode, head); statusErr != nil {
-		provider.WarnUpstreamError(p.name, req.Model, "", statusErr.StatusCode, string(head))
-		return statusErr
+	if rErr != nil && !errors.Is(rErr, io.EOF) {
+		return guard.Err(fmt.Errorf("read codebuddy response: %w", rErr))
 	}
-	// The upstream always streams for chat, so a body that opens as a JSON
-	// object is an error envelope, not a generation. One larger than the sniff
-	// window cannot be decoded: fail the target instead of forwarding a
-	// refusal as if it were the answer.
+
+	writeHeaders := func() {
+		for k, vv := range resp.Header {
+			for _, v := range vv {
+				w.Header().Add(k, v)
+			}
+		}
+		w.WriteHeader(resp.StatusCode)
+	}
+
+	var stream io.Reader
 	if trimmed := bytes.TrimLeft(head, " \t\r\n"); len(trimmed) > 0 && trimmed[0] == '{' {
-		if !json.Valid(trimmed) {
+		// Possible error envelope: read up to the sniff bound total to
+		// classify it before anything reaches the client.
+		full, readErr := io.ReadAll(io.LimitReader(io.MultiReader(bytes.NewReader(head), guarded), maxRefusalBytes+1))
+		if readErr != nil {
+			return guard.Err(fmt.Errorf("read codebuddy response: %w", readErr))
+		}
+		head = full
+		if statusErr := parseError(resp.StatusCode, head); statusErr != nil {
+			provider.WarnUpstreamError(p.name, req.Model, "", statusErr.StatusCode, string(head))
+			return statusErr
+		}
+		// The upstream always streams for chat, so a body that opens as a JSON
+		// object is an error envelope, not a generation. One larger than the
+		// sniff window cannot be decoded: fail the target instead of
+		// forwarding a refusal as if it were the answer.
+		if !json.Valid(bytes.TrimLeft(head, " \t\r\n")) {
 			provider.WarnUpstreamError(p.name, req.Model, "", resp.StatusCode, string(head))
 			return provider.NewHTTPStatusError(http.StatusBadGateway, "codebuddy: unreadable upstream error envelope")
 		}
-	}
-	if resp.StatusCode != http.StatusOK {
-		provider.WarnUpstreamError(p.name, req.Model, "", resp.StatusCode, string(head))
-		return provider.NewHTTPStatusError(resp.StatusCode, fmt.Sprintf("upstream status %d", resp.StatusCode))
+		if resp.StatusCode != http.StatusOK {
+			provider.WarnUpstreamError(p.name, req.Model, "", resp.StatusCode, string(head))
+			return provider.NewHTTPStatusError(resp.StatusCode, fmt.Sprintf("upstream status %d", resp.StatusCode))
+		}
+		writeHeaders()
+		stream = io.MultiReader(bytes.NewReader(head), guarded)
+	} else {
+		if statusErr := parseError(resp.StatusCode, head); statusErr != nil {
+			provider.WarnUpstreamError(p.name, req.Model, "", statusErr.StatusCode, string(head))
+			return statusErr
+		}
+		if resp.StatusCode != http.StatusOK {
+			provider.WarnUpstreamError(p.name, req.Model, "", resp.StatusCode, string(head))
+			return provider.NewHTTPStatusError(resp.StatusCode, fmt.Sprintf("upstream status %d", resp.StatusCode))
+		}
+		writeHeaders()
+		stream = io.MultiReader(bytes.NewReader(head), guarded)
 	}
 
-	for k, vv := range resp.Header {
-		for _, v := range vv {
-			w.Header().Add(k, v)
+	return guard.Err(forwardTracked(stream, w))
+}
+
+// forwardTracked copies r to w chunk by chunk, flushing after each write, and
+// reports an incomplete stream when EOF arrives without a completion signal.
+func forwardTracked(r io.Reader, w http.ResponseWriter) error {
+	flusher, _ := w.(http.Flusher)
+	buf := make([]byte, 32*1024)
+	var pending []byte
+	complete := false
+	lost := false
+	scan := func(chunk []byte) {
+		if lost {
+			i := bytes.IndexByte(chunk, '\n')
+			if i < 0 {
+				return
+			}
+			lost = false
+			chunk = chunk[i+1:]
+			if len(chunk) == 0 {
+				return
+			}
+		}
+		pending = append(pending, chunk...)
+		for {
+			i := bytes.IndexByte(pending, '\n')
+			if i < 0 {
+				break
+			}
+			if provider.CompletionSignal(pending[:i]) {
+				complete = true
+			}
+			pending = pending[i+1:]
+		}
+		if len(pending) > provider.MaxSSELine {
+			pending, lost = nil, true
 		}
 	}
-	w.WriteHeader(resp.StatusCode)
-
-	flusher, _ := w.(http.Flusher)
-	remaining := io.MultiReader(bytes.NewReader(head), guarded)
-	buf := make([]byte, 32*1024)
 	for {
-		n, rErr := remaining.Read(buf)
+		n, rErr := r.Read(buf)
 		if n > 0 {
+			scan(buf[:n])
 			if _, wErr := w.Write(buf[:n]); wErr != nil {
 				return wErr
 			}
@@ -478,9 +545,15 @@ func (p *codebuddyProvider) chatWithKey(ctx context.Context, req provider.ChatRe
 		}
 		if rErr != nil {
 			if errors.Is(rErr, io.EOF) {
-				return guard.Err(nil)
+				if !complete && len(pending) > 0 && !lost && provider.CompletionSignal(pending) {
+					return nil
+				}
+				if !complete {
+					return errors.New("codebuddy: incomplete SSE response")
+				}
+				return nil
 			}
-			return guard.Err(rErr)
+			return rErr
 		}
 	}
 }

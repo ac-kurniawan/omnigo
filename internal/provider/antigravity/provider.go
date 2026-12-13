@@ -21,13 +21,14 @@ import (
 
 type Provider struct {
 	name          string
+	baseURL       string
 	store         provider.CredStore
 	client        *http.Client
 	stream        *http.Client
 	idle          time.Duration
 	streamTimeout time.Duration
 	pool          provider.AccountPool
-	tokens        sync.Map
+	tokens        *sync.Map
 }
 
 // maxSSELine is the longest Gemini SSE line the scanner will accept. Thinking
@@ -45,24 +46,28 @@ var sseBufferPool = sync.Pool{
 }
 
 func New(cfg provider.Config, store provider.CredStore) provider.Provider {
+	resolved := BaseURL()
 	if base := strings.TrimRight(cfg.BaseURL, "/"); base != "" {
-		baseURL = normalizeBaseURL(base)
+		resolved = normalizeBaseURL(base)
 	}
 	timeout := cfg.Timeout
 	if timeout <= 0 {
 		timeout = 60 * time.Second
 	}
-	if cfg.Transport != nil {
-		SetHTTPTransport(cfg.Transport)
-	}
 	client := &http.Client{Timeout: timeout, Transport: cfg.Transport}
+	tokens := cfg.TokenManagers
+	if tokens == nil {
+		tokens = &sync.Map{}
+	}
 	return &Provider{
 		name:          cfg.Name,
+		baseURL:       resolved,
 		store:         store,
 		client:        client,
 		stream:        provider.StreamClient(client),
 		idle:          timeout,
 		streamTimeout: cfg.StreamTimeout,
+		tokens:        tokens,
 	}
 }
 
@@ -91,11 +96,11 @@ func (p *Provider) Models(ctx context.Context) ([]provider.Model, error) {
 		c, err := tokens.EnsureFreshToken(ctx)
 		if err == nil {
 			var ids []string
-			ids, err = fetchModels(ctx, c.AccessToken, c.ProjectID)
+			ids, err = p.fetchModels(ctx, c.AccessToken, c.ProjectID)
 			if err != nil && isAuthError(err) && c.RefreshToken != "" {
 				if fresh, refErr := tokens.ForceRefreshToken(ctx, c.AccessToken); refErr == nil {
 					c = fresh
-					ids, err = fetchModels(ctx, c.AccessToken, c.ProjectID)
+					ids, err = p.fetchModels(ctx, c.AccessToken, c.ProjectID)
 				}
 			}
 			if err == nil {
@@ -170,14 +175,33 @@ func (p *Provider) chatWithAccount(ctx context.Context, req provider.ChatRequest
 	// exchange only, not credential work.
 	guard := provider.NewIdleGuard(p.idle, provider.StreamBudget(p.streamTimeout, req.Stream), func() { cancel(provider.ErrUpstreamStall) })
 	defer guard.Stop()
-	resp, err := p.sendStreamRequest(ctx, c, req, upstreamModel)
+	resp, respErr := p.sendStreamRequest(ctx, c, req, upstreamModel)
+	firstClosed := false
+	var firstBody io.ReadCloser
+	if resp != nil {
+		firstBody = resp.Body
+		defer func() {
+			if !firstClosed {
+				firstBody.Close()
+			}
+		}()
+	}
+	err = respErr
 	if err != nil && isAuthStatus(resp) && c.RefreshToken != "" {
-		if resp != nil {
-			resp.Body.Close()
-		}
 		if fresh, refErr := tokens.ForceRefreshToken(ctx, c.AccessToken); refErr == nil {
 			c = fresh
-			resp, err = p.sendStreamRequest(ctx, c, req, upstreamModel)
+			if resp != nil {
+				// Release the first attempt's connection before the retry,
+				// exactly once; the deferred close above is the backstop for
+				// the paths that never retry.
+				resp.Body.Close()
+				firstClosed = true
+			}
+			resp, respErr = p.sendStreamRequest(ctx, c, req, upstreamModel)
+			err = respErr
+			if resp != nil {
+				defer resp.Body.Close()
+			}
 		} else {
 			return refErr
 		}
@@ -185,7 +209,6 @@ func (p *Provider) chatWithAccount(ctx context.Context, req provider.ChatRequest
 	if err != nil {
 		return guard.Err(err)
 	}
-	defer resp.Body.Close()
 	if resp.StatusCode == http.StatusTooManyRequests {
 		snippet := provider.UpstreamSnippet(resp.Body)
 		err := newRateLimitError(resp.Header, snippet)
@@ -241,7 +264,7 @@ func (p *Provider) sendStreamRequest(ctx context.Context, c provider.Credentials
 	if err != nil {
 		return nil, err
 	}
-	up, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/v1internal:streamGenerateContent?alt=sse", bytes.NewReader(body))
+	up, err := http.NewRequestWithContext(ctx, http.MethodPost, p.baseURL+"/v1internal:streamGenerateContent?alt=sse", bytes.NewReader(body))
 	if err != nil {
 		return nil, err
 	}
@@ -277,11 +300,13 @@ func isAuthStatus(resp *http.Response) bool {
 }
 
 func (p *Provider) tokenManager(account provider.Credentials) *TokenManager {
-	key := account.Identity()
-	if key == "" {
-		key = account.RefreshToken
+	var key string
+	if identity := account.Identity(); identity != "" {
+		key = p.name + "\x00" + identity
+	} else {
+		key = p.name + "\x00legacy\x00" + account.RefreshToken
 	}
-	manager, _ := p.tokens.LoadOrStore(key, NewTokenManager(provider.ScopedStore(p.store, account)))
+	manager, _ := p.tokens.LoadOrStore(key, NewTokenManager(provider.ScopedStore(p.store, account), p.baseURL))
 	return manager.(*TokenManager)
 }
 

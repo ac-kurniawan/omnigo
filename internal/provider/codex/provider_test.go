@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"net/http"
@@ -182,7 +183,7 @@ func TestProviderAccountPoolFallsBackOnPreCommitFailure(t *testing.T) {
 }
 
 func TestProviderAccountPoolFallsBackOnTransportFailure(t *testing.T) {
-	saved := UnaryClient().Transport
+	saved := UnaryTransport()
 	t.Cleanup(func() { SetHTTPTransport(saved) })
 	transport := &failingTransport{}
 	store := &poolCredStore{creds: []provider.Credentials{
@@ -1401,5 +1402,65 @@ func TestProviderZeroPayloadDisconnectFailsOverAccounts(t *testing.T) {
 	}
 	if requests.Load() != 2 {
 		t.Fatalf("upstream requests = %d, want exactly 2", requests.Load())
+	}
+}
+
+// Two provider instances rebuilt from the same account must share one TokenManager
+// through Config.TokenManagers, so a rotating refresh token is spent once.
+func TestSharedTokenManagersAcrossInstancesRotateOnce(t *testing.T) {
+	oldURL := tokenURL
+	t.Cleanup(func() { tokenURL = oldURL })
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := calls.Add(1)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"access_token":  fmt.Sprintf("access-%d", n),
+			"refresh_token": fmt.Sprintf("refresh-%d", n),
+			"expires_in":    3600,
+		})
+	}))
+	defer server.Close()
+	tokenURL = server.URL
+
+	acct := provider.Credentials{
+		AccessToken: "access-old", RefreshToken: "refresh-old",
+		UserID: "user-1", AccountID: "ws-1",
+		ExpiresAt: time.Now().Add(time.Minute),
+	}
+	store := &memoryCredStore{creds: acct}
+	shared := &sync.Map{}
+	p1 := New(provider.Config{Name: "codex", TokenManagers: shared}, store).(*Provider)
+	p2 := New(provider.Config{Name: "codex", TokenManagers: shared}, store).(*Provider)
+
+	var wg sync.WaitGroup
+	errs := make(chan error, 8)
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		p := p1
+		if i%2 == 1 {
+			p = p2
+		}
+		go func(p *Provider) {
+			defer wg.Done()
+			creds, err := p.tokenManager(acct).EnsureFreshToken(context.Background())
+			if err != nil {
+				errs <- err
+				return
+			}
+			if creds.AccessToken != "access-1" {
+				errs <- fmt.Errorf("creds access = %q, want access-1", creds.AccessToken)
+			}
+		}(p)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Error(err)
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("refresh calls = %d, want 1", calls.Load())
+	}
+	if got := store.Get().AccessToken; got != "access-1" {
+		t.Fatalf("stored access token = %q, want access-1", got)
 	}
 }

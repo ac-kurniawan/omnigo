@@ -84,3 +84,32 @@ func TestSnapshotKeyIsProviderQualified(t *testing.T) {
 		t.Fatalf("All() len = %d, want 2 (same identity under two providers)", n)
 	}
 }
+
+// A snapshot observed earlier must never replace a newer one, however it
+// arrives (a slow poll finishing after a fresh live-traffic observation).
+func TestCachePutIgnoresOlderObservedAt(t *testing.T) {
+	c := NewCache()
+	newer := AccountSnapshot{Provider: "cx", Identity: "a", Status: StatusAvailable, ObservedAt: time.Unix(200, 0)}
+	if !c.Put(newer) {
+		t.Fatal("Put(newer) = false, want true")
+	}
+	older := AccountSnapshot{Provider: "cx", Identity: "a", Status: StatusExhausted, ObservedAt: time.Unix(100, 0)}
+	if c.Put(older) {
+		t.Fatal("Put(older) = true, want false")
+	}
+	got, _ := c.Get("cx", "a")
+	if got.Status != StatusAvailable {
+		t.Fatalf("status = %q, want available (newer snapshot retained)", got.Status)
+	}
+	// Equal timestamps replace; zero timestamps keep replace-always semantics.
+	equal := AccountSnapshot{Provider: "cx", Identity: "a", Status: StatusExhausted, ObservedAt: time.Unix(200, 0)}
+	if !c.Put(equal) {
+		t.Fatal("Put(equal timestamp) = false, want true")
+	}
+	if !c.Put(AccountSnapshot{Provider: "cx", Identity: "a", Status: StatusAvailable}) {
+		t.Fatal("Put(zero timestamp) = false, want true")
+	}
+	if c.Put(AccountSnapshot{Identity: "a"}) {
+		t.Fatal("Put(empty provider) = true, want false")
+	}
+}

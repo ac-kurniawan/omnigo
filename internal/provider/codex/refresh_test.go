@@ -3,6 +3,7 @@ package codex
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -305,5 +306,124 @@ func TestRefreshTokenReusedRequiresReauthentication(t *testing.T) {
 	_, err := manager.EnsureFreshToken(context.Background())
 	if err == nil || err.Error() != "codex: re-authentication required; use Connect ChatGPT" {
 		t.Fatalf("error = %v", err)
+	}
+}
+
+type failFirstPutStore struct {
+	inner *memoryCredStore
+	calls atomic.Int32
+}
+
+func (s *failFirstPutStore) Get() provider.Credentials { return s.inner.Get() }
+func (s *failFirstPutStore) Put(c provider.Credentials) error {
+	if s.calls.Add(1) == 1 {
+		return errors.New("disk full")
+	}
+	return s.inner.Put(c)
+}
+
+// A rotated pair whose persistence failed must be retried from memory on the
+// next call, without spending the superseded refresh token upstream again.
+func TestPendingRotationRetriesPersistWithoutSecondRefresh(t *testing.T) {
+	oldURL := tokenURL
+	t.Cleanup(func() { tokenURL = oldURL })
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"access_token":  "access-new",
+			"refresh_token": "refresh-new",
+			"expires_in":    3600,
+		})
+	}))
+	defer server.Close()
+	tokenURL = server.URL
+
+	inner := &memoryCredStore{creds: provider.Credentials{
+		AccessToken: "access-old", RefreshToken: "refresh-old", ExpiresAt: time.Now().Add(time.Minute),
+	}}
+	store := &failFirstPutStore{inner: inner}
+	manager := NewTokenManager(store)
+
+	creds, err := manager.EnsureFreshToken(context.Background())
+	if err == nil {
+		t.Fatal("first call should report the persistence failure")
+	}
+	if creds.AccessToken != "access-new" || creds.RefreshToken != "refresh-new" {
+		t.Fatalf("creds = %+v", creds)
+	}
+	if inner.Get().RefreshToken != "refresh-old" {
+		t.Fatalf("store should still hold old pair after failed Put: %+v", inner.Get())
+	}
+
+	creds, err = manager.EnsureFreshToken(context.Background())
+	if err != nil {
+		t.Fatalf("second call: %v", err)
+	}
+	if creds.AccessToken != "access-new" {
+		t.Fatalf("creds = %+v", creds)
+	}
+	if inner.Get().RefreshToken != "refresh-new" {
+		t.Fatalf("pending rotation not persisted: %+v", inner.Get())
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("upstream refresh calls = %d, want 1", calls.Load())
+	}
+}
+
+// When the store moved on to a fresh login, a pending rotation must be
+// discarded instead of clobbering it: the next refresh spends the fresh
+// login's refresh token, not the superseded one.
+func TestPendingRotationDiscardedWhenStoreMovedOn(t *testing.T) {
+	oldURL := tokenURL
+	t.Cleanup(func() { tokenURL = oldURL })
+	var calls atomic.Int32
+	var lastRefresh atomic.Value
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		lastRefresh.Store(body["refresh_token"])
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"access_token":  "access-new",
+			"refresh_token": "refresh-new",
+			"expires_in":    3600,
+		})
+	}))
+	defer server.Close()
+	tokenURL = server.URL
+
+	inner := &memoryCredStore{creds: provider.Credentials{
+		AccessToken: "access-old", RefreshToken: "refresh-old", ExpiresAt: time.Now().Add(time.Minute),
+	}}
+	manager := NewTokenManager(&failFirstPutStore{inner: inner})
+	if _, err := manager.EnsureFreshToken(context.Background()); err == nil {
+		t.Fatal("expected persistence failure")
+	}
+
+	// Fresh login lands in the store behind the manager's back. Its token
+	// is already expired so the call enters refresh() and its pending
+	// check, instead of returning via the freshness shortcut.
+	fresh := provider.Credentials{
+		AccessToken: "access-fresh", RefreshToken: "refresh-fresh",
+		ExpiresAt: time.Now().Add(-time.Minute),
+	}
+	inner.creds = fresh
+
+	creds, err := manager.EnsureFreshToken(context.Background())
+	if err != nil {
+		t.Fatalf("EnsureFreshToken: %v", err)
+	}
+	if got := lastRefresh.Load(); got != "refresh-fresh" {
+		t.Fatalf("second refresh spent %v, want refresh-fresh (pending discarded, superseded token not reused)", got)
+	}
+	if creds.AccessToken != "access-new" || creds.RefreshToken != "refresh-new" {
+		t.Fatalf("creds = %+v, want the fresh login's rotation", creds)
+	}
+	if inner.Get().AccessToken != "access-new" {
+		t.Fatalf("store = %+v, want the fresh login's rotation persisted (pending must not clobber then vanish)", inner.Get())
+	}
+	if calls.Load() != 2 {
+		t.Fatalf("upstream refresh calls = %d, want 2", calls.Load())
 	}
 }

@@ -1,11 +1,11 @@
 package api
 
 import (
+	"context"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -15,6 +15,7 @@ import (
 	"github.com/ac-kurniawan/omnigo/internal/provider"
 	"github.com/ac-kurniawan/omnigo/internal/provider/antigravity"
 	"github.com/ac-kurniawan/omnigo/internal/provider/codex"
+	"github.com/ac-kurniawan/omnigo/internal/quota"
 	"github.com/ac-kurniawan/omnigo/internal/vault"
 )
 
@@ -128,55 +129,6 @@ func TestRegistryRebuildsProviderOnStreamTimeoutChange(t *testing.T) {
 	}
 }
 
-// Token refresh and quota polls must ride the registry pool, not a private
-// default transport, while keeping their own 15s client so they never inherit
-// the streaming client's unbounded deadline.
-func TestUnaryClientsShareRegistryTransport(t *testing.T) {
-	agyTransport := antigravity.UnaryClient().Transport
-	cxTransport := codex.UnaryClient().Transport
-	t.Cleanup(func() {
-		antigravity.SetHTTPTransport(agyTransport)
-		codex.SetHTTPTransport(cxTransport)
-	})
-
-	registry := newProviderRegistry(vault.NewMemoryStore(&vault.Vault{}))
-	cfg := &config.Config{Providers: []config.Provider{
-		{Name: "agy", Type: "antigravity"},
-		{Name: "cx", Type: "codex"},
-	}}
-	registry.ensure(cfg)
-
-	agy, ok := registry.Get(cfg, "agy")
-	if !ok {
-		t.Fatal("antigravity provider missing")
-	}
-	cx, ok := registry.Get(cfg, "cx")
-	if !ok {
-		t.Fatal("codex provider missing")
-	}
-
-	agyUnary := antigravity.UnaryClient()
-	cxUnary := codex.UnaryClient()
-	if agyUnary.Timeout != 15*time.Second || cxUnary.Timeout != 15*time.Second {
-		t.Fatalf("unary timeouts = %v, %v; want 15s", agyUnary.Timeout, cxUnary.Timeout)
-	}
-	if agyUnary.Transport != registry.transport || cxUnary.Transport != registry.transport {
-		t.Fatalf("unary transports = %T, %T; want the registry transport", agyUnary.Transport, cxUnary.Transport)
-	}
-
-	agyStream, ok := providerClient(agy)
-	if !ok || agyStream == agyUnary {
-		t.Fatal("antigravity streaming client must be distinct from the unary client")
-	}
-	cxStream, ok := providerClient(cx)
-	if !ok || cxStream == cxUnary {
-		t.Fatal("codex streaming client must be distinct from the unary client")
-	}
-	if agyStream.Timeout != 0 || cxStream.Timeout != 0 {
-		t.Fatalf("streaming timeouts = %v, %v; want unbounded", agyStream.Timeout, cxStream.Timeout)
-	}
-}
-
 func providerClient(p provider.Provider) (*http.Client, bool) {
 	type clientHolder interface{ Client() *http.Client }
 	holder, ok := p.(clientHolder)
@@ -186,62 +138,59 @@ func providerClient(p provider.Provider) (*http.Client, bool) {
 	return holder.Client(), true
 }
 
-// The bounded clients no longer own a transport, so the registry's one close
-// must reach the connections their token and quota calls parked.
-func TestCloseIdleConnectionsReachesUnaryClients(t *testing.T) {
-	agyTransport := antigravity.UnaryClient().Transport
+// Replaces the old shared-pool expectation: unary calls no longer ride the
+// registry transport, so construction must leave a sentinel transport intact.
+func TestConstructingProvidersDoesNotMutateUnaryTransport(t *testing.T) {
+	agySaved := antigravity.UnaryTransport()
+	cxSaved := codex.UnaryTransport()
 	t.Cleanup(func() {
-		antigravity.SetHTTPTransport(agyTransport)
+		antigravity.SetHTTPTransport(agySaved)
+		codex.SetHTTPTransport(cxSaved)
 	})
-	var mu sync.Mutex
-	open := map[net.Conn]bool{}
-	upstream := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-	}))
-	upstream.Config.ConnState = func(c net.Conn, state http.ConnState) {
-		mu.Lock()
-		defer mu.Unlock()
-		switch state {
-		case http.StateNew:
-			open[c] = true
-		case http.StateClosed:
-			delete(open, c)
-		}
-	}
-	upstream.Start()
-	defer upstream.Close()
+	agySentinel := &http.Transport{}
+	cxSentinel := &http.Transport{}
+	antigravity.SetHTTPTransport(agySentinel)
+	codex.SetHTTPTransport(cxSentinel)
 
 	registry := newProviderRegistry(vault.NewMemoryStore(&vault.Vault{}))
-	cfg := &config.Config{Providers: []config.Provider{{Name: "agy", Type: "antigravity"}}}
+	cfg := &config.Config{Providers: []config.Provider{
+		{Name: "agy", Type: "antigravity"},
+		{Name: "cx", Type: "codex"},
+	}}
 	registry.ensure(cfg)
 
-	saved := antigravity.BaseURL()
-	antigravity.SetBaseURL(upstream.URL)
-	t.Cleanup(func() { antigravity.SetBaseURL(saved) })
+	if got := antigravity.UnaryTransport(); got != agySentinel {
+		t.Fatalf("antigravity unary transport = %T, want sentinel unchanged", got)
+	}
+	if got := codex.UnaryTransport(); got != cxSentinel {
+		t.Fatalf("codex unary transport = %T, want sentinel unchanged", got)
+	}
+	if got := antigravity.UnaryTimeout(); got != 15*time.Second {
+		t.Fatalf("antigravity unary timeout = %v, want 15s", got)
+	}
+	if got := codex.UnaryTimeout(); got != 15*time.Second {
+		t.Fatalf("codex unary timeout = %v, want 15s", got)
+	}
 
-	resp, err := antigravity.UnaryClient().Get(upstream.URL + "/v1internal:fetchAvailableModels")
-	if err != nil {
-		t.Fatal(err)
+	agy, ok := registry.Get(cfg, "agy")
+	if !ok {
+		t.Fatal("antigravity provider missing")
 	}
-	resp.Body.Close()
-	if countOpen(open, &mu) == 0 {
-		t.Fatal("unary call opened no pooled connection")
+	cx, ok := registry.Get(cfg, "cx")
+	if !ok {
+		t.Fatal("codex provider missing")
 	}
-
-	registry.CloseIdleConnections()
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) && countOpen(open, &mu) != 0 {
-		time.Sleep(10 * time.Millisecond)
+	agyStream, ok := providerClient(agy)
+	if !ok {
+		t.Fatal("antigravity streaming client missing")
 	}
-	if got := countOpen(open, &mu); got != 0 {
-		t.Fatalf("idle connections after close = %d, want 0", got)
+	cxStream, ok := providerClient(cx)
+	if !ok {
+		t.Fatal("codex streaming client missing")
 	}
-}
-
-func countOpen(open map[net.Conn]bool, mu *sync.Mutex) int {
-	mu.Lock()
-	defer mu.Unlock()
-	return len(open)
+	if agyStream.Timeout != 0 || cxStream.Timeout != 0 {
+		t.Fatalf("streaming timeouts = %v, %v; want unbounded", agyStream.Timeout, cxStream.Timeout)
+	}
 }
 
 func BenchmarkBuildProviderPerRequest(b *testing.B) {
@@ -253,8 +202,84 @@ func BenchmarkBuildProviderPerRequest(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for b.Loop() {
-		if _, err := buildProvider(pc, store, nil, config.Timeouts{Request: 20 * time.Second, Stream: 10 * time.Minute}); err != nil {
+		if _, _, err := buildProvider(pc, store, nil, config.Timeouts{Request: 20 * time.Second, Stream: 10 * time.Minute}, nil); err != nil {
 			b.Fatal(err)
 		}
+	}
+}
+
+// A quota-cap change alone must rebuild the provider: the cached instance
+// carries the old caps into its quota math.
+func TestRegistryRebuildsProviderOnQuotaCapChange(t *testing.T) {
+	var builds atomic.Int32
+	var lastQuota provider.QuotaConfig
+	provider.Register("quota-cap-reload-test", func(cfg provider.Config, store provider.CredStore) provider.Provider {
+		builds.Add(1)
+		lastQuota = cfg.Quota
+		return &fakeProvider{name: cfg.Name}
+	})
+	registry := newProviderRegistry(vault.NewMemoryStore(&vault.Vault{}))
+	cfg := &config.Config{Providers: []config.Provider{{Name: "p", Type: "quota-cap-reload-test", Quota: config.ProviderQuota{MonthlyCredits: 10}}}}
+	if _, ok := registry.Get(cfg, "p"); !ok {
+		t.Fatal("provider missing")
+	}
+	if lastQuota.MonthlyCredits != 10 {
+		t.Fatalf("quota = %+v, want monthly 10", lastQuota)
+	}
+
+	cfg2 := &config.Config{Providers: []config.Provider{{Name: "p", Type: "quota-cap-reload-test", Quota: config.ProviderQuota{MonthlyCredits: 42}}}}
+	if _, ok := registry.Get(cfg2, "p"); !ok {
+		t.Fatal("provider missing after reload")
+	}
+	if builds.Load() != 2 {
+		t.Fatalf("builds = %d, want 2 (provider reused across quota-cap change)", builds.Load())
+	}
+	if lastQuota.MonthlyCredits != 42 {
+		t.Fatalf("provider quota after reload = %+v, want monthly 42", lastQuota)
+	}
+}
+
+// max_concurrency wraps the serving provider in a limiter that does not carry
+// the quota interfaces. Targets, fetch, observer registration, and draining
+// must still reach the concrete provider through the unwrapped entry.
+func TestQuotaInterfacesSurviveConcurrencyLimit(t *testing.T) {
+	concrete := &quotaTestProvider{snapshot: quota.AccountSnapshot{Status: quota.StatusAvailable}}
+	provider.Register("quota-limit-test", func(cfg provider.Config, store provider.CredStore) provider.Provider {
+		return concrete
+	})
+	store := vault.NewMemoryStore(&vault.Vault{
+		ProviderAccounts: map[string][]vault.ProviderSecret{
+			"lim": {{AccountID: "acct-1", Email: "a@b.com"}},
+		},
+	})
+	reg := newProviderRegistry(store)
+	reg.quotaCache = quota.NewCache()
+	cfg := &config.Config{Providers: []config.Provider{{
+		Name: "lim", Type: "quota-limit-test", MaxConcurrency: 1,
+	}}}
+	if _, ok := reg.Get(cfg, "lim"); !ok {
+		t.Fatal("provider missing")
+	}
+
+	targets := reg.quotaTargets(func() *config.Config { return cfg })()
+	if len(targets) != 1 {
+		t.Fatalf("targets = %+v, want the limited provider's account", targets)
+	}
+
+	snap, err := reg.quotaFetch(func() *config.Config { return cfg })(context.Background(), "lim", "acct-1:a@b.com")
+	if err != nil {
+		t.Fatalf("quotaFetch behind limit: %v", err)
+	}
+	if snap.Status != quota.StatusAvailable {
+		t.Fatalf("status = %s", snap.Status)
+	}
+
+	if concrete.observer == nil {
+		t.Fatal("quota observer never reached the concrete provider behind the limiter")
+	}
+
+	reg.quotaDrainer(func() *config.Config { return cfg })("lim", "acct-1:a@b.com", "", 10*time.Minute, "quota")
+	if got := concrete.drains["acct-1:a@b.com"]; got != 10*time.Minute {
+		t.Fatalf("drain behind limit did not reach concrete provider: %v", concrete.drains)
 	}
 }

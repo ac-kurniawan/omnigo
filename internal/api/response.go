@@ -62,6 +62,25 @@ func (s *sseCommitState) feed(body []byte) bool {
 	return false
 }
 
+// finish evaluates whatever is still pending at end of stream: the
+// unterminated final line, and an event whose blank-line terminator never
+// arrived. It reports ready only for actual text/tool content — never [DONE],
+// ping, role, reasoning, or an empty finish.
+func (s *sseCommitState) finish() bool {
+	if s.ready {
+		return true
+	}
+	if len(s.partial) > 0 {
+		line := s.partial
+		s.partial = nil
+		s.consumeLine(line)
+	}
+	if sseContentEvent(s.event, s.data) {
+		s.ready = true
+	}
+	return s.ready
+}
+
 func (s *sseCommitState) consumeLine(line []byte) {
 	if n := len(line); n > 0 && line[n-1] == '\r' {
 		line = line[:n-1]
@@ -214,6 +233,43 @@ func ssePingName(name string) bool {
 
 var errResponseCommitted = errors.New("response already committed")
 
+// maxBufferedCompletionBytes caps a non-streaming attempt body before it
+// commits, so a runaway upstream cannot grow memory without bound while the
+// gateway decides whether to fail over. Tests lower it temporarily.
+var maxBufferedCompletionBytes = provider.MaxCompletionBodyBytes
+
+var errBufferedCompletionTooLarge = errors.New("upstream completion exceeds 8 MiB")
+
+// validateBufferedResponse applies the response checks a buffered attempt
+// must pass before anything reaches the client: a 2xx status, a non-empty
+// body, a stream carrying an actual reply, and (for JSON) a valid chat
+// completion with text or a tool call.
+func validateBufferedResponse(status int, header http.Header, body []byte, stream bool) error {
+	if status < http.StatusOK || status >= http.StatusMultipleChoices {
+		return provider.NewHTTPStatusError(status, "")
+	}
+	if len(body) == 0 {
+		return errors.New("upstream returned an empty response")
+	}
+	if stream {
+		s := sseCommitState{}
+		s.feed(body)
+		if !s.finish() {
+			return errors.New("upstream returned no reply")
+		}
+		return nil
+	}
+	if strings.Contains(header.Get("Content-Type"), "application/json") {
+		if !json.Valid(body) {
+			return errors.New("upstream returned malformed JSON")
+		}
+		if chatJSONWithoutReply(body) {
+			return errors.New("upstream returned no reply")
+		}
+	}
+	return nil
+}
+
 type bufferedResponseWriter struct {
 	destination   http.ResponseWriter
 	header        http.Header
@@ -226,6 +282,9 @@ type bufferedResponseWriter struct {
 	// frame, for an attempt that has no failover left to protect.
 	forward bool
 	sse     sseCommitState
+	// bufferErr records an oversized non-streaming body; once set, every
+	// later write fails the same way and finish reports it.
+	bufferErr error
 }
 
 // newBufferedResponseWriter builds the attempt writer for a streaming reply.
@@ -266,6 +325,14 @@ func (w *bufferedResponseWriter) Write(data []byte) (int, error) {
 			w.sse.feed(data)
 		}
 		return w.destination.Write(data)
+	}
+	if w.bufferErr != nil {
+		return 0, w.bufferErr
+	}
+	if !w.stream && w.body.Len()+len(data) > maxBufferedCompletionBytes {
+		w.body.Reset()
+		w.bufferErr = errBufferedCompletionTooLarge
+		return 0, w.bufferErr
 	}
 	if !w.headerWritten {
 		w.headerWritten = true
@@ -317,7 +384,7 @@ func (w *bufferedResponseWriter) finish(err error) error {
 		// Forward mode put the frames on the wire before it could prove a
 		// reply. The stream is committed either way, so the only honest report
 		// left is the committed-failure path.
-		if w.forward && !w.sse.ready {
+		if w.forward && !w.sse.finish() {
 			return errors.Join(errResponseCommitted, errors.New("upstream returned no reply"))
 		}
 		return nil
@@ -325,24 +392,18 @@ func (w *bufferedResponseWriter) finish(err error) error {
 	if err != nil {
 		return err
 	}
-	if w.status < http.StatusOK || w.status >= http.StatusMultipleChoices {
-		return provider.NewHTTPStatusError(w.status, "")
+	if w.bufferErr != nil {
+		return w.bufferErr
 	}
-	if w.body.Len() == 0 {
-		return errors.New("upstream returned an empty response")
-	}
-	if w.stream {
-		// A forwarded attempt already committed its frames, so there is
-		// nothing left to classify here.
-		if !w.forward && !w.sse.feed(w.body.Bytes()) {
-			return errors.New("upstream returned no reply")
+	if !(w.stream && w.forward) {
+		// A forwarded streaming attempt already committed its frames, so
+		// there is nothing left to classify here. Everything else must
+		// pass the shared validation before commit.
+		if w.stream {
+			w.sse.feed(w.body.Bytes())
 		}
-	} else if strings.Contains(w.header.Get("Content-Type"), "application/json") {
-		if !json.Valid(w.body.Bytes()) {
-			return errors.New("upstream returned malformed JSON")
-		}
-		if chatJSONWithoutReply(w.body.Bytes()) {
-			return errors.New("upstream returned no reply")
+		if err := validateBufferedResponse(w.status, w.header, w.body.Bytes(), w.stream); err != nil {
+			return err
 		}
 	}
 	w.commit()

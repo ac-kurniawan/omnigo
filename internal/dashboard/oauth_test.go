@@ -83,7 +83,7 @@ func TestOAuthCallbackPersistsTokens(t *testing.T) {
 	s.exchange = func(r *http.Request, code, redirectURI string) (*antigravity.Token, error) {
 		return &antigravity.Token{AccessToken: "at", RefreshToken: "rt", ExpiresAt: time.Now().Add(time.Hour)}, nil
 	}
-	s.discover = func(r *http.Request, accessToken string) (string, error) {
+	s.discover = func(r *http.Request, baseURL, accessToken string) (string, error) {
 		return "proj-42", nil
 	}
 	s.discoverIdentity = func(r *http.Request, accessToken string) (antigravity.Identity, error) {
@@ -207,7 +207,7 @@ func TestAntigravityOAuthCallbacksAppendAndUpdateByGoogleSubject(t *testing.T) {
 		call++
 		return &antigravity.Token{AccessToken: "access-" + code, RefreshToken: "refresh-" + code, ExpiresAt: time.Now().Add(time.Hour)}, nil
 	}
-	s.discover = func(r *http.Request, accessToken string) (string, error) { return "project", nil }
+	s.discover = func(r *http.Request, baseURL, accessToken string) (string, error) { return "project", nil }
 	s.discoverIdentity = func(r *http.Request, accessToken string) (antigravity.Identity, error) {
 		if strings.Contains(accessToken, "second") {
 			return antigravity.Identity{AccountID: "google-2", Email: "two@example.com"}, nil
@@ -270,7 +270,7 @@ func TestOAuthCallbackEscapesProviderName(t *testing.T) {
 	s.exchange = func(r *http.Request, code, redirectURI string) (*antigravity.Token, error) {
 		return &antigravity.Token{AccessToken: "at", RefreshToken: "rt"}, nil
 	}
-	s.discover = func(r *http.Request, accessToken string) (string, error) {
+	s.discover = func(r *http.Request, baseURL, accessToken string) (string, error) {
 		return "proj", nil
 	}
 	s.discoverIdentity = func(r *http.Request, accessToken string) (antigravity.Identity, error) {
@@ -320,7 +320,7 @@ func TestOAuthPasteCallbackFullURL(t *testing.T) {
 		gotRedirectURI = redirectURI
 		return &antigravity.Token{AccessToken: "at-paste", RefreshToken: "rt-paste", ExpiresAt: time.Now().Add(time.Hour)}, nil
 	}
-	s.discover = func(r *http.Request, accessToken string) (string, error) {
+	s.discover = func(r *http.Request, baseURL, accessToken string) (string, error) {
 		return "proj-pasted", nil
 	}
 	s.discoverIdentity = func(r *http.Request, accessToken string) (antigravity.Identity, error) {
@@ -415,7 +415,7 @@ func TestOAuthPasteCallbackRawCode(t *testing.T) {
 		gotRedirectURI = redirectURI
 		return &antigravity.Token{AccessToken: "at-code", RefreshToken: "rt-code", ExpiresAt: time.Now().Add(time.Hour)}, nil
 	}
-	s.discover = func(r *http.Request, accessToken string) (string, error) {
+	s.discover = func(r *http.Request, baseURL, accessToken string) (string, error) {
 		return "proj-code", nil
 	}
 	s.discoverIdentity = func(r *http.Request, accessToken string) (antigravity.Identity, error) {
@@ -553,5 +553,37 @@ func TestCodexOAuthCallbacksSameWorkspaceDistinctUsers(t *testing.T) {
 	}
 	if got[0].Email != "alice@example.com" || got[1].Email != "bob@example.com" {
 		t.Fatalf("unexpected stored accounts: %+v", got)
+	}
+}
+
+// Dashboard login discovery must target the provider's configured BaseURL,
+// the same host inference and refresh use.
+func TestOAuthCallbackDiscoversProjectAtProviderBaseURL(t *testing.T) {
+	store := vault.NewMemoryStore(&vault.Vault{ProviderSecrets: map[string]vault.ProviderSecret{}})
+	cfg := &config.Config{Providers: []config.Provider{{Name: "agy", Type: "antigravity", BaseURL: "https://custom.example.test"}}}
+	s := newServer(func() *config.Config { return cfg }, store, nil)
+	s.exchange = func(r *http.Request, code, redirectURI string) (*antigravity.Token, error) {
+		return &antigravity.Token{AccessToken: "at", RefreshToken: "rt", ExpiresAt: time.Now().Add(time.Hour)}, nil
+	}
+	var gotBaseURL string
+	s.discover = func(r *http.Request, baseURL, accessToken string) (string, error) {
+		gotBaseURL = baseURL
+		return "proj-42", nil
+	}
+	s.discoverIdentity = func(r *http.Request, accessToken string) (antigravity.Identity, error) {
+		return antigravity.Identity{AccountID: "google-1", Email: "user@example.com"}, nil
+	}
+
+	req := httptest.NewRequest("GET", "/oauth/callback?state=st&code=c", nil)
+	req.Host = "localhost:8080"
+	req.AddCookie(&http.Cookie{Name: "omnigo_oauth_state", Value: "st"})
+	req.AddCookie(&http.Cookie{Name: "omnigo_oauth_provider", Value: "agy"})
+	rr := httptest.NewRecorder()
+	s.routes().ServeHTTP(rr, req)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("status = %d, body %s", rr.Code, rr.Body.String())
+	}
+	if gotBaseURL != "https://custom.example.test" {
+		t.Fatalf("discover baseURL = %q, want the provider's configured BaseURL", gotBaseURL)
 	}
 }

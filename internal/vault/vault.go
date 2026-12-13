@@ -9,6 +9,8 @@ import (
 	"time"
 
 	"gopkg.in/yaml.v3"
+
+	"github.com/ac-kurniawan/omnigo/internal/config"
 )
 
 type ProviderSecret struct {
@@ -155,7 +157,7 @@ func Save(path string, key []byte, v *Vault) error {
 	if err != nil {
 		return fmt.Errorf("marshal file: %w", err)
 	}
-	if err := os.WriteFile(path, out, 0o600); err != nil {
+	if err := config.WriteFileAtomic(path, out, 0o600); err != nil {
 		return fmt.Errorf("write vault: %w", err)
 	}
 	return nil
@@ -212,17 +214,21 @@ func ResolveKey(envKey, keyPath string) ([]byte, error) {
 		}
 		return []byte(envKey), nil
 	}
-	if b, err := os.ReadFile(keyPath); err == nil {
+	b, err := os.ReadFile(keyPath)
+	if err == nil {
 		if len(b) != 32 {
 			return nil, fmt.Errorf("key file %s must be exactly 32 bytes", keyPath)
 		}
 		return b, nil
 	}
+	if !os.IsNotExist(err) {
+		return nil, fmt.Errorf("read key file: %w", err)
+	}
 	key := make([]byte, 32)
 	if _, err := rand.Read(key); err != nil {
 		return nil, err
 	}
-	if err := os.WriteFile(keyPath, key, 0o600); err != nil {
+	if err := config.WriteFileAtomic(keyPath, key, 0o600); err != nil {
 		return nil, fmt.Errorf("write key file: %w", err)
 	}
 	return key, nil

@@ -156,7 +156,7 @@ func exchange(ctx context.Context, form url.Values) (*Token, error) {
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.Header.Set("Accept", "application/json")
-	resp, err := unaryClient.Do(req)
+	resp, err := doUnary(req)
 	if err != nil {
 		return nil, err
 	}

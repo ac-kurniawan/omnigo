@@ -2,6 +2,7 @@ package api
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -466,5 +467,125 @@ func TestMessagesComboFailsOverBeforeFirstEvent(t *testing.T) {
 		if event.Type == "error" {
 			t.Fatalf("error event on the clean fallback stream: %v", got)
 		}
+	}
+}
+
+// A Messages combo whose first target streams an empty finish (role +
+// finish_reason, no reply) must fail over instead of returning a blank 200.
+func TestMessagesComboEmptyFinishFailsOver(t *testing.T) {
+	cfg := &config.Config{
+		Providers: []config.Provider{{Name: "openai", Type: "openai", BaseURL: "https://x", Models: []string{"bad", "gpt-4o"}}},
+		Combos: []config.Combo{{Name: "auto", Strategy: "priority", Targets: []config.ComboTarget{
+			{Provider: "openai", Model: "bad"}, {Provider: "openai", Model: "gpt-4o"},
+		}}},
+	}
+	_, post, calls := messagesGateway(t, cfg, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		flusher, _ := w.(http.Flusher)
+		if decodeModel(r) == "bad" {
+			for _, chunk := range []string{
+				`{"choices":[{"index":0,"delta":{"role":"assistant"}}]}`,
+				`{"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}`,
+			} {
+				_, _ = w.Write([]byte("data: " + chunk + "\n\n"))
+				flusher.Flush()
+			}
+			_, _ = w.Write([]byte("data: [DONE]\n\n"))
+			return
+		}
+		for _, chunk := range []string{
+			`{"choices":[{"index":0,"delta":{"content":"ok"}}]}`,
+			`{"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}`,
+		} {
+			_, _ = w.Write([]byte("data: " + chunk + "\n\n"))
+			flusher.Flush()
+		}
+		_, _ = w.Write([]byte("data: [DONE]\n\n"))
+	}))
+
+	resp := post(t, `{"model":"auto","max_tokens":64,"stream":true,"messages":[{"role":"user","content":"hi"}]}`)
+	body := readAll(t, resp)
+	events := readAnthropicEvents(t, body)
+	got := messageTypes(events)
+	if len(got) == 0 || got[len(got)-1] != "message_stop" {
+		t.Fatalf("events = %v, want message_stop from second target; body=%q", got, body)
+	}
+	if calls.Load() != 2 {
+		t.Fatalf("upstream calls = %d, want 2 (empty finish must fail over)", calls.Load())
+	}
+	if strings.Count(body, `"text":"ok"`) != 1 {
+		t.Fatalf("ok text count wrong in body %q", body)
+	}
+}
+
+// Content on the unterminated final line must be delivered once.
+func TestMessagesFinalContentWithoutTrailingNewline(t *testing.T) {
+	cfg := responsesConfig("gpt-4o")
+	_, post, calls := messagesGateway(t, cfg, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte(`data: {"choices":[{"index":0,"delta":{"content":"tail"},"finish_reason":"stop"}]}`))
+	}))
+
+	resp := post(t, `{"model":"openai/gpt-4o","max_tokens":64,"stream":true,"messages":[{"role":"user","content":"hi"}]}`)
+	body := readAll(t, resp)
+	events := readAnthropicEvents(t, body)
+	got := messageTypes(events)
+	if len(got) == 0 || got[len(got)-1] != "message_stop" {
+		t.Fatalf("events = %v, want message_stop", got)
+	}
+	if c := strings.Count(body, `"text":"tail"`); c != 1 {
+		t.Fatalf("tail delta count = %d, body=%q", c, body)
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("calls = %d, want 1", calls.Load())
+	}
+}
+
+func TestAnthropicAttemptFinishSemantics(t *testing.T) {
+	empty := newAnthropicTx(httptest.NewRecorder(), "m")
+	empty.flagStream()
+	att := empty.attempt().(finisher)
+	_, _ = att.(http.ResponseWriter).Write([]byte("data: {\"choices\":[{\"delta\":{\"role\":\"assistant\"},\"finish_reason\":\"stop\"}]}\n\n"))
+	if err := att.finish(nil); err == nil || errors.Is(err, errResponseCommitted) {
+		t.Fatalf("empty finish = %v, want plain failover error", err)
+	}
+
+	trunc := newAnthropicTx(httptest.NewRecorder(), "m")
+	trunc.flagStream()
+	att2 := trunc.attempt().(finisher)
+	_, _ = att2.(http.ResponseWriter).Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n"))
+	if err := att2.finish(nil); !errors.Is(err, errResponseCommitted) {
+		t.Fatalf("truncated committed finish = %v, want errResponseCommitted", err)
+	}
+}
+
+// An over-limit non-streaming Messages attempt fails over with no partial
+// bytes reaching the client.
+func TestMessagesOverLimitAttemptFailsOverCleanly(t *testing.T) {
+	setBufferedCap(t, 64)
+	cfg := &config.Config{
+		Providers: []config.Provider{{Name: "openai", Type: "openai", BaseURL: "https://x", Models: []string{"bad", "gpt-4o"}}},
+		Combos: []config.Combo{{Name: "auto", Strategy: "priority", Targets: []config.ComboTarget{
+			{Provider: "openai", Model: "bad"}, {Provider: "openai", Model: "gpt-4o"},
+		}}},
+	}
+	_, post, calls := messagesGateway(t, cfg, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if decodeModel(r) == "bad" {
+			_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"` + strings.Repeat("x", 100) + `"}}]}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"ok"}}]}`))
+	}))
+	resp := post(t, `{"model":"auto","max_tokens":64,"messages":[{"role":"user","content":"hi"}]}`)
+	body := readAll(t, resp)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, body = %s", resp.StatusCode, body)
+	}
+	if !strings.Contains(body, `"text":"ok"`) || strings.Contains(body, strings.Repeat("x", 20)) {
+		t.Fatalf("body = %q, want only the second target's object", body)
+	}
+	if calls.Load() != 2 {
+		t.Fatalf("calls = %d, want 2", calls.Load())
 	}
 }

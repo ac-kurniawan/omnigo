@@ -205,24 +205,54 @@ func accountKey(account Credentials, index int) string {
 }
 
 func ScopedStore(store CredStore, account Credentials) CredStore {
-	return &scopedStore{store: store, identity: account.Identity(), current: account}
+	return &scopedStore{store: store, identity: account.Identity(), current: account, previousRefreshToken: account.RefreshToken, previousAccessToken: account.AccessToken}
 }
 
 type scopedStore struct {
 	store    CredStore
 	identity string
 
-	mu      sync.RWMutex
-	current Credentials
+	mu                   sync.RWMutex
+	current              Credentials
+	previousRefreshToken string
+	previousAccessToken  string
 }
 
 func (s *scopedStore) Get() Credentials {
 	if pooled, ok := s.store.(AccountStore); ok {
-		for _, account := range pooled.Accounts() {
-			if s.identity != "" && account.Identity() == s.identity {
-				return account
+		accounts := pooled.Accounts()
+		if s.identity != "" {
+			for _, account := range accounts {
+				if account.Identity() == s.identity {
+					return account
+				}
 			}
+			// The account was deleted or replaced by re-authentication. The
+			// captured credential must not be resurrected.
+			return Credentials{}
 		}
+		// Legacy identity-less account: match only the credential this scope
+		// was opened for (by refresh token, or by access token for a
+		// token-only account). Snapshot under lock: Put updates these fields
+		// concurrently with refreshes on other goroutines.
+		for attempt := 0; attempt < 2; attempt++ {
+			s.mu.RLock()
+			prevRefresh, prevAccess := s.previousRefreshToken, s.previousAccessToken
+			s.mu.RUnlock()
+			for _, account := range accounts {
+				if prevRefresh != "" && account.RefreshToken == prevRefresh {
+					return account
+				}
+				if prevAccess != "" && account.AccessToken == prevAccess {
+					return account
+				}
+			}
+			// A rotation landing between the Accounts snapshot and the field
+			// snapshot can miss once; re-read both and rescan before giving
+			// up, so a concurrent refresh cannot spuriously empty the scope.
+			accounts = pooled.Accounts()
+		}
+		return Credentials{}
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -231,10 +261,19 @@ func (s *scopedStore) Get() Credentials {
 
 func (s *scopedStore) Put(credentials Credentials) error {
 	if pooled, ok := s.store.(AccountStore); ok {
-		return pooled.PutAccount(s.identity, credentials)
+		err := pooled.PutAccount(s.identity, credentials)
+		if err == nil {
+			s.mu.Lock()
+			s.previousRefreshToken = credentials.RefreshToken
+			s.previousAccessToken = credentials.AccessToken
+			s.mu.Unlock()
+		}
+		return err
 	}
 	s.mu.Lock()
 	s.current = credentials
+	s.previousRefreshToken = credentials.RefreshToken
+	s.previousAccessToken = credentials.AccessToken
 	s.mu.Unlock()
 	return s.store.Put(credentials)
 }

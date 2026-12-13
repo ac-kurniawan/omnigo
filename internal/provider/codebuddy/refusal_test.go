@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -59,6 +60,7 @@ func TestChatForwardsAGenerationPastTheSniffWindow(t *testing.T) {
 	for body.Len() < 2*maxRefusalBytes {
 		body.WriteString(`data: {"choices":[{"delta":{"content":"frequency limit"}}]}` + "\n\n")
 	}
+	body.WriteString("data: [DONE]\n\n")
 	payload := body.String()
 	p := newRefusalProvider(t, func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
@@ -93,5 +95,81 @@ func TestChatLargeErrorEnvelopeFailsTheTarget(t *testing.T) {
 	}
 	if rec.Body.Len() != 0 {
 		t.Fatalf("wrote %d bytes before failing", rec.Body.Len())
+	}
+}
+
+type signalingWriter struct {
+	header http.Header
+	status int
+	body   strings.Builder
+	seen   chan struct{}
+	once   sync.Once
+}
+
+func (w *signalingWriter) Header() http.Header {
+	if w.header == nil {
+		w.header = make(http.Header)
+	}
+	return w.header
+}
+func (w *signalingWriter) WriteHeader(status int) { w.status = status }
+func (w *signalingWriter) Write(p []byte) (int, error) {
+	n, err := w.body.Write(p)
+	w.once.Do(func() { close(w.seen) })
+	return n, err
+}
+func (w *signalingWriter) Flush() {}
+
+// The first frame must reach the client as soon as it arrives, not after a
+// 64 KiB sniff window fills or the upstream closes.
+func TestChatForwardsFirstFrameBeforeUpstreamEOF(t *testing.T) {
+	release := make(chan struct{})
+	p := newRefusalProvider(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"early\"}}]}\n\n"))
+		w.(http.Flusher).Flush()
+		<-release
+		_, _ = w.Write([]byte("data: [DONE]\n\n"))
+	})
+	defer func() {
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
+	}()
+
+	out := &signalingWriter{seen: make(chan struct{})}
+	done := make(chan error, 1)
+	go func() {
+		done <- p.ChatCompletion(context.Background(), provider.ChatRequest{
+			Model: "glm-5.2", Stream: true, Raw: []byte(`{"messages":[]}`),
+		}, out)
+	}()
+	select {
+	case <-out.seen:
+	case <-time.After(3 * time.Second):
+		t.Fatal("first frame was held back waiting for more upstream data")
+	}
+	close(release)
+	if err := <-done; err != nil {
+		t.Fatalf("ChatCompletion: %v", err)
+	}
+	if !strings.Contains(out.body.String(), "early") {
+		t.Fatalf("body = %q, want the early frame", out.body.String())
+	}
+}
+
+// An upstream that ends without a completion signal is truncated.
+func TestChatTruncatedStreamReturnsIncomplete(t *testing.T) {
+	p := newRefusalProvider(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n"))
+	})
+	err := p.ChatCompletion(context.Background(), provider.ChatRequest{
+		Model: "glm-5.2", Stream: true, Raw: []byte(`{"messages":[]}`),
+	}, httptest.NewRecorder())
+	if err == nil || !strings.Contains(err.Error(), "incomplete SSE response") {
+		t.Fatalf("err = %v, want incomplete SSE response", err)
 	}
 }

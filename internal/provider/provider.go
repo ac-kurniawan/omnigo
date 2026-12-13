@@ -180,6 +180,9 @@ type Config struct {
 	Transport     http.RoundTripper
 	StreamTimeout time.Duration
 	Quota         QuotaConfig
+	// TokenManagers, when supplied, is shared across provider rebuilds so a
+	// rebuild never spawns a second owner for the same rotating refresh token.
+	TokenManagers *sync.Map
 }
 
 // QuotaConfig carries the plan allowances a provider's quota endpoint does not

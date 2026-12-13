@@ -3,11 +3,16 @@ package main
 import (
 	"bytes"
 	"context"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -385,4 +390,297 @@ func (f *fakeProvider) Models(ctx context.Context) ([]provider.Model, error) {
 
 func (f *fakeProvider) Test(ctx context.Context) provider.TestResult {
 	return provider.TestResult{OK: true, LatencyMS: 10}
+}
+
+func writeStateFiles(t *testing.T, dir string, key []byte, port int, corruptAuth bool) (cfgPath, authPath string) {
+	t.Helper()
+	cfgPath = filepath.Join(dir, "config.yaml")
+	authPath = filepath.Join(dir, "auth.yaml")
+	cfgYAML := "server:\n  host: 127.0.0.1\n  port: " + itoaTest(port) + "\nproviders:\n  - name: openai\n    type: openai\n    base_url: https://x\n    models: [gpt-4o]\n"
+	if err := os.WriteFile(cfgPath, []byte(cfgYAML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if corruptAuth {
+		if err := os.WriteFile(authPath, []byte("not a valid vault"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	} else {
+		v := &vault.Vault{
+			ProviderSecrets:  map[string]vault.ProviderSecret{},
+			ProviderAccounts: map[string][]vault.ProviderSecret{},
+		}
+		if err := vault.Save(authPath, key, v); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return cfgPath, authPath
+}
+
+func itoaTest(n int) string {
+	if n == 0 {
+		return "0"
+	}
+	neg := n < 0
+	if neg {
+		n = -n
+	}
+	b := []byte{}
+	for n > 0 {
+		b = append([]byte{byte('0' + n%10)}, b...)
+		n /= 10
+	}
+	if neg {
+		b = append([]byte{'-'}, b...)
+	}
+	return string(b)
+}
+
+// A vault failure during reload must not publish the new config.
+func TestReloadVaultFailureKeepsOldConfig(t *testing.T) {
+	dir := t.TempDir()
+	key := make([]byte, 32)
+	for i := range key {
+		key[i] = byte(i + 1)
+	}
+	cfgPath, authPath := writeStateFiles(t, dir, key, 8080, false)
+	state, err := newState(cfgPath, authPath, key)
+	if err != nil {
+		t.Fatalf("newState: %v", err)
+	}
+	if got := state.getCfg().Server.Port; got != 8080 {
+		t.Fatalf("port = %d, want 8080", got)
+	}
+	oldVault := state.store.Get()
+
+	// Change port and corrupt the vault.
+	writeStateFiles(t, dir, key, 9090, true)
+	if err := state.reload(); err == nil {
+		t.Fatal("expected reload error")
+	}
+	if got := state.getCfg().Server.Port; got != 8080 {
+		t.Fatalf("port after failed reload = %d, want 8080", got)
+	}
+	if state.store.Get() != oldVault {
+		t.Fatal("vault replaced despite reload failure")
+	}
+}
+
+func TestConcurrentMutateAndReloadStayConsistent(t *testing.T) {
+	dir := t.TempDir()
+	key := make([]byte, 32)
+	for i := range key {
+		key[i] = 1
+	}
+	cfgPath, authPath := writeStateFiles(t, dir, key, 8080, false)
+	state, err := newState(cfgPath, authPath, key)
+	if err != nil {
+		t.Fatalf("newState: %v", err)
+	}
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(2)
+		port := 9000 + i
+		go func(port int) {
+			defer wg.Done()
+			_ = state.mutate(func(c *config.Config) error {
+				c.Server.Port = port
+				return nil
+			})
+		}(port)
+		go func() {
+			defer wg.Done()
+			_ = state.reload()
+		}()
+	}
+	wg.Wait()
+	onDisk, err := config.Load(cfgPath)
+	if err != nil {
+		t.Fatalf("Load disk: %v", err)
+	}
+	if state.getCfg().Server.Port != onDisk.Server.Port {
+		t.Fatalf("live port %d != disk port %d", state.getCfg().Server.Port, onDisk.Server.Port)
+	}
+	if state.store.Get() == nil {
+		t.Fatal("vault nil")
+	}
+	// Vault must still load with the key.
+	if _, err := vault.Load(authPath, key); err != nil {
+		t.Fatalf("vault load: %v", err)
+	}
+}
+
+type orderRecorder struct {
+	mu    sync.Mutex
+	order []string
+}
+
+func (o *orderRecorder) add(s string) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.order = append(o.order, s)
+}
+
+func (o *orderRecorder) snapshot() []string {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return append([]string(nil), o.order...)
+}
+
+type recordingListener struct {
+	net.Listener
+	rec  *orderRecorder
+	once sync.Once
+}
+
+func (l *recordingListener) Close() error {
+	l.once.Do(func() { l.rec.add("shutdown-close-listener") })
+	return l.Listener.Close()
+}
+
+type fakeFlusher struct {
+	rec       *orderRecorder
+	handlerOK *atomic.Bool
+	sawOK     atomic.Bool
+}
+
+func (f *fakeFlusher) Flush() error {
+	if f.handlerOK != nil && f.handlerOK.Load() {
+		f.sawOK.Store(true)
+	}
+	f.rec.add("flush")
+	return nil
+}
+
+type fakeIdleCloser struct{ rec *orderRecorder }
+
+func (f *fakeIdleCloser) CloseIdleConnections() { f.rec.add("idle") }
+
+func TestShutdownServerSecondSignalShortensDrain(t *testing.T) {
+	rec := &orderRecorder{}
+	release := make(chan struct{})
+	defer close(release)
+	handlerDone := &atomic.Bool{}
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-release
+		handlerDone.Store(true)
+		_, _ = w.Write([]byte("[DONE]"))
+	})
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &http.Server{Handler: handler}
+	go func() { _ = srv.Serve(&recordingListener{Listener: ln, rec: rec}) }()
+
+	// Blocked in-flight request.
+	reqDone := make(chan struct{})
+	go func() {
+		defer close(reqDone)
+		resp, err := http.Get("http://" + ln.Addr().String() + "/")
+		if err == nil && resp != nil {
+			_ = resp.Body.Close()
+		}
+	}()
+	// Give the request time to reach the handler.
+	time.Sleep(100 * time.Millisecond)
+
+	sigs := make(chan os.Signal, 2)
+	cancel := func() { rec.add("cancel") }
+	flusher := &fakeFlusher{rec: rec, handlerOK: handlerDone}
+	idle := &fakeIdleCloser{rec: rec}
+
+	done := make(chan error, 1)
+	go func() {
+		done <- shutdownServer(srv, time.Minute, cancel, flusher, idle, sigs)
+	}()
+	// One signal to the shutdown helper shortens the drain.
+	time.Sleep(100 * time.Millisecond)
+	sigs <- syscall.SIGTERM
+
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("shutdown did not return promptly after second signal")
+	}
+	order := rec.snapshot()
+	t.Logf("order=%v", order)
+	// cancel must precede listener close (Shutdown), flush after listener
+	// close, idle last.
+	idx := map[string]int{}
+	for i, s := range order {
+		if _, ok := idx[s]; !ok {
+			idx[s] = i
+		}
+	}
+	for _, want := range []string{"cancel", "shutdown-close-listener", "flush", "idle"} {
+		if _, ok := idx[want]; !ok {
+			t.Fatalf("missing %q in order %v", want, order)
+		}
+	}
+	if !(idx["cancel"] < idx["shutdown-close-listener"] && idx["shutdown-close-listener"] < idx["flush"] && idx["flush"] < idx["idle"]) {
+		t.Fatalf("order = %v", order)
+	}
+	_ = reqDone
+}
+
+func TestShutdownServerDrainsInFlightThenFlushes(t *testing.T) {
+	rec := &orderRecorder{}
+	release := make(chan struct{})
+	handlerDone := &atomic.Bool{}
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-release
+		_, _ = w.Write([]byte("[DONE]"))
+		handlerDone.Store(true)
+	})
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &http.Server{Handler: handler}
+	serveDone := make(chan error, 1)
+	go func() { serveDone <- srv.Serve(ln) }()
+
+	bodyCh := make(chan string, 1)
+	go func() {
+		resp, err := http.Get("http://" + ln.Addr().String() + "/")
+		if err != nil {
+			bodyCh <- "err:" + err.Error()
+			return
+		}
+		defer resp.Body.Close()
+		b, _ := io.ReadAll(resp.Body)
+		bodyCh <- string(b)
+	}()
+	time.Sleep(100 * time.Millisecond)
+
+	sigs := make(chan os.Signal, 2)
+	flusher := &fakeFlusher{rec: rec, handlerOK: handlerDone}
+	idle := &fakeIdleCloser{rec: rec}
+	done := make(chan error, 1)
+	go func() {
+		done <- shutdownServer(srv, 5*time.Second, func() { rec.add("cancel") }, flusher, idle, sigs)
+	}()
+	time.Sleep(100 * time.Millisecond)
+	close(release)
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("shutdownServer: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("shutdown did not return after drain")
+	}
+	select {
+	case body := <-bodyCh:
+		if body != "[DONE]" {
+			t.Fatalf("body = %q, want [DONE]", body)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("client did not receive [DONE] before shutdown returned")
+	}
+	if !flusher.sawOK.Load() {
+		t.Fatalf("flush did not include late drain mark, order=%v", rec.snapshot())
+	}
+	<-serveDone
 }

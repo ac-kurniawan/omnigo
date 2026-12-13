@@ -102,7 +102,7 @@ func ResolvePaths(dirFlag, cfgFlag, authFlag, keyFlag string) (*Paths, error) {
 		if exampleBytes, err := os.ReadFile("config.example.yaml"); err == nil && len(exampleBytes) > 0 {
 			content = exampleBytes
 		}
-		if err := os.WriteFile(cfgPath, content, 0644); err != nil {
+		if err := WriteFileAtomic(cfgPath, content, 0644); err != nil {
 			return nil, fmt.Errorf("seed initial config to %s: %w", cfgPath, err)
 		}
 	}

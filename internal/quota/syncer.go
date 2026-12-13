@@ -218,7 +218,12 @@ func (s *Syncer) pollTarget(ctx context.Context, target Target) {
 		snapshot.Reason = "quota fetch failed"
 	}
 
-	s.cache.Put(snapshot)
+	accepted := s.cache.Put(snapshot)
+	if !accepted {
+		// A newer observation for this credential is already in the cache:
+		// do not record metrics or drain from a superseded read.
+		return
+	}
 	s.record(snapshot, target)
 
 	if s.auto() && snapshot.Status == StatusExhausted {

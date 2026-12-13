@@ -31,7 +31,11 @@ func (r *providerRegistry) quotaTargets(cfg func() *config.Config) func() []quot
 			if !ok {
 				continue
 			}
-			if _, ok := p.(provider.QuotaFetcher); !ok {
+			quotaP := p
+			if unwrapped, ok := r.quotaProviderFor(current, pc.Name); ok {
+				quotaP = unwrapped
+			}
+			if _, ok := quotaP.(provider.QuotaFetcher); !ok {
 				continue
 			}
 			for _, account := range r.store.Get().Accounts(pc.Name) {
@@ -78,6 +82,9 @@ func (r *providerRegistry) quotaFetch(cfg func() *config.Config) func(context.Co
 		if !ok {
 			return quota.AccountSnapshot{}, errProviderUnavailable
 		}
+		if unwrapped, ok := r.quotaProviderFor(current, providerName); ok {
+			p = unwrapped
+		}
 		fetcher, ok := p.(provider.QuotaFetcher)
 		if !ok {
 			return quota.AccountSnapshot{}, errNoQuotaEndpoint
@@ -105,6 +112,9 @@ func (r *providerRegistry) quotaDrainer(getCfg func() *config.Config) func(provi
 		p, ok := r.Get(cfg, providerName)
 		if !ok {
 			return
+		}
+		if unwrapped, ok := r.quotaProviderFor(cfg, providerName); ok {
+			p = unwrapped
 		}
 		pooled, ok := p.(interface {
 			MarkQuotaDrained(identity, model string, cooldown time.Duration, reason string)

@@ -54,24 +54,6 @@ const maxRetainedLine = 64 * 1024
 // client a truncated body that looks like a finished answer.
 var errIncompleteStream = errors.New("openai: incomplete SSE response")
 
-var (
-	sseDataPrefix = []byte("data:")
-	sseDone       = []byte("[DONE]")
-)
-
-// finishReasonKey is the exact bytes of the finish_reason field name, so the
-// completeness scan can skip the JSON decode of every content chunk.
-var finishReasonKey = []byte(`"finish_reason"`)
-
-// sseCompletionSignal is the chunk shape the completeness scan needs. Only
-// choices are decoded; everything else (usage, id, model) is ignored, so a
-// provider's extra fields never affect the check.
-type sseCompletionSignal struct {
-	Choices []struct {
-		FinishReason *string `json:"finish_reason"`
-	} `json:"choices"`
-}
-
 type openAIProvider struct {
 	name          string
 	baseURL       string
@@ -306,7 +288,7 @@ func (s *sseProxyState) scanLines(chunk []byte) bool {
 		}
 		s.addLine(chunk[:i])
 		if !s.lost {
-			if isCompletionSignal(s.line) {
+			if CompletionSignal(s.line) {
 				finished = true
 			}
 			s.observeUsage(s.line)
@@ -333,7 +315,7 @@ func (s *sseProxyState) addLine(p []byte) {
 // pendingComplete reports whether the trailing, unterminated line is itself a
 // completion signal.
 func (s *sseProxyState) pendingComplete() bool {
-	return !s.lost && isCompletionSignal(s.line)
+	return !s.lost && CompletionSignal(s.line)
 }
 
 // observeUsage keeps the last Chat Completions usage object on a data line.
@@ -356,35 +338,6 @@ func (s *sseProxyState) release() {
 		return
 	}
 	s.line = s.line[:0]
-}
-
-// isCompletionSignal reports whether one SSE line ends the stream: either a
-// [DONE] sentinel or a chunk whose choices carry a non-null finish_reason.
-// Only data lines count; comments and other fields never complete a stream.
-// The JSON decode runs only on lines that contain the field, so content chunks
-// (which carry a null finish_reason) are not decoded.
-func isCompletionSignal(line []byte) bool {
-	payload, ok := bytes.CutPrefix(line, sseDataPrefix)
-	if !ok {
-		return false
-	}
-	payload = bytes.TrimSpace(payload)
-	if bytes.Equal(payload, sseDone) {
-		return true
-	}
-	if !bytes.Contains(payload, finishReasonKey) {
-		return false
-	}
-	var chunk sseCompletionSignal
-	if err := json.Unmarshal(payload, &chunk); err != nil {
-		return false
-	}
-	for _, c := range chunk.Choices {
-		if c.FinishReason != nil && *c.FinishReason != "" {
-			return true
-		}
-	}
-	return false
 }
 
 // allowedResponseHeaders lists the upstream headers worth forwarding to a

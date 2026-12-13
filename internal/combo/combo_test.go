@@ -798,3 +798,23 @@ func Test429IsNotRetriedOnTheSameTarget(t *testing.T) {
 		t.Fatalf("429 was retried %d times on the same target", calls)
 	}
 }
+
+// A dispatch that finishes successfully just after the combo budget fires is
+// still a success: its response is complete, and turning it into a deadline
+// error discards a good answer.
+func TestComboSuccessAfterDeadlineIsNotFailure(t *testing.T) {
+	cb := Combo{
+		Name: "auto", Strategy: "priority", Timeout: 10 * time.Millisecond,
+		Targets: []Target{{Provider: "p1", Model: "m1"}},
+	}
+	got, err := cb.Run(context.Background(), func(ctx context.Context, target Target) error {
+		time.Sleep(25 * time.Millisecond)
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("Dispatch: %v, want nil (selected target %v)", err, got)
+	}
+	if got.Provider != "p1" {
+		t.Fatalf("target = %+v, want p1", got)
+	}
+}

@@ -513,3 +513,25 @@ func TestValidateRejectsDuplicateAndDanglingReferences(t *testing.T) {
 		})
 	}
 }
+
+// A truncated or emptied config file must not reload into an empty live config.
+func TestLoadRejectsEmptyFile(t *testing.T) {
+	for name, content := range map[string]string{
+		"zero bytes": "",
+		"whitespace": " \n\t\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			p := filepath.Join(t.TempDir(), "config.yaml")
+			if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			_, err := Load(p)
+			if err == nil {
+				t.Fatal("expected empty configuration error")
+			}
+			if !strings.Contains(err.Error(), "empty configuration") {
+				t.Fatalf("error = %v, want empty configuration", err)
+			}
+		})
+	}
+}

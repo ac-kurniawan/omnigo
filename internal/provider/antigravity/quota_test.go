@@ -31,10 +31,10 @@ func antigravityQuotaAccount() provider.Credentials {
 func serveQuota(t *testing.T, handler http.HandlerFunc) *httptest.Server {
 	t.Helper()
 	srv := httptest.NewServer(handler)
-	orig := baseURL
-	baseURL = srv.URL
+	orig := BaseURL()
+	SetBaseURL(srv.URL)
 	t.Cleanup(func() {
-		baseURL = orig
+		SetBaseURL(orig)
 		srv.Close()
 	})
 	return srv

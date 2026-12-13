@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/signal"
 	"strconv"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -31,13 +32,15 @@ import (
 type appState struct {
 	cfgPath  string
 	authPath string
+	key      []byte
 	store    *vault.Store
 
+	mu  sync.Mutex
 	cfg atomic.Pointer[config.Config]
 }
 
 func newState(cfgPath, authPath string, key []byte) (*appState, error) {
-	s := &appState{cfgPath: cfgPath, authPath: authPath}
+	s := &appState{cfgPath: cfgPath, authPath: authPath, key: key}
 	store, err := vault.NewStore(authPath, key)
 	if err != nil {
 		return nil, err
@@ -50,16 +53,29 @@ func newState(cfgPath, authPath string, key []byte) (*appState, error) {
 }
 
 func (s *appState) reload() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.reloadLocked()
+}
+
+// reloadLocked publishes the new config only after the vault (when present)
+// has also loaded, so a corrupt auth file cannot leave a new config paired
+// with the old vault. Caller must hold s.mu.
+func (s *appState) reloadLocked() error {
 	cfg, err := config.Load(s.cfgPath)
 	if err != nil {
 		return err
 	}
-	s.cfg.Store(cfg)
 	if _, err := os.Stat(s.authPath); err == nil {
-		if err := s.store.Reload(); err != nil {
+		v, err := vault.Load(s.authPath, s.key)
+		if err != nil {
 			return err
 		}
+		s.store.Swap(v)
+	} else if !os.IsNotExist(err) {
+		return err
 	}
+	s.cfg.Store(cfg)
 	return nil
 }
 
@@ -101,10 +117,12 @@ func modTime(path string) time.Time {
 }
 
 func (s *appState) mutate(fn func(*config.Config) error) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if err := config.Mutate(s.cfgPath, fn); err != nil {
 		return err
 	}
-	return s.reload()
+	return s.reloadLocked()
 }
 
 // newApp wires the HTTP handler. responseCache is created once in main from
@@ -180,6 +198,46 @@ func shutdownDrainFor(stream time.Duration) time.Duration {
 // shutdownDrain is how long Shutdown waits for in-flight generations.
 func shutdownDrain(cfg *config.Config) time.Duration {
 	return serverTimeouts(cfg).Drain
+}
+
+type shutdownDrainFlusher interface {
+	Flush() error
+}
+
+type shutdownIdleCloser interface {
+	CloseIdleConnections()
+}
+
+// shutdownServer stops background work, drains in-flight requests up to the
+// drain budget (a further signal on sigs shortens the wait), persists drain
+// state recorded by requests that finished during the drain, then closes idle
+// upstream connections.
+func shutdownServer(srv *http.Server, drain time.Duration, cancel context.CancelFunc, tracker shutdownDrainFlusher, runtime shutdownIdleCloser, sigs <-chan os.Signal) error {
+	cancel()
+	drainCtx, drainCancel := context.WithTimeout(context.Background(), drain)
+	defer drainCancel()
+
+	done := make(chan struct{})
+	go func() {
+		select {
+		case <-sigs:
+			drainCancel()
+		case <-drainCtx.Done():
+		case <-done:
+		}
+	}()
+
+	err := srv.Shutdown(drainCtx)
+	if tracker != nil {
+		if ferr := tracker.Flush(); ferr != nil {
+			log.Printf("drain persistence: %v", ferr)
+		}
+	}
+	if runtime != nil {
+		runtime.CloseIdleConnections()
+	}
+	close(done)
+	return err
 }
 
 // applyServerTimeouts copies the derived deadlines onto srv. WriteTimeout is
@@ -287,8 +345,9 @@ func main() {
 		}
 	}()
 
-	sigCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
+	sigs := make(chan os.Signal, 2)
+	signal.Notify(sigs, os.Interrupt, syscall.SIGTERM)
+	defer signal.Stop(sigs)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -345,13 +404,10 @@ func main() {
 	select {
 	case err := <-serverErr:
 		log.Fatalf("server: %v", err)
-	case <-sigCtx.Done():
+	case <-sigs:
 		log.Printf("shutting down OmniGo gracefully...")
-		shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), shutdownDrain(state.getCfg()))
-		defer shutdownCancel()
-		if err := srv.Shutdown(shutdownCtx); err != nil {
+		if err := shutdownServer(srv, shutdownDrain(state.getCfg()), cancel, tracker, runtime, sigs); err != nil {
 			log.Printf("shutdown error: %v", err)
 		}
-		runtime.CloseIdleConnections()
 	}
 }

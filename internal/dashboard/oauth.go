@@ -102,7 +102,7 @@ func (s *Server) oauthCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	projectID, err := s.discover(r, tok.AccessToken)
+	projectID, err := s.discover(r, pc.BaseURL, tok.AccessToken)
 	if err != nil {
 		projectID = ""
 	}
@@ -225,7 +225,7 @@ func (s *Server) oauthPasteCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	projectID, err := s.discover(r, tok.AccessToken)
+	projectID, err := s.discover(r, pc.BaseURL, tok.AccessToken)
 	if err != nil {
 		projectID = ""
 	}

@@ -43,6 +43,24 @@ var sseLineBufferPool = sync.Pool{
 
 var sseDoneBytes = []byte(sseDoneSentinel)
 
+var (
+	sseDataPrefix = []byte("data:")
+	sseDone       = []byte("[DONE]")
+)
+
+// finishReasonKey is the exact bytes of the finish_reason field name, so the
+// completeness scan can skip the JSON decode of every content chunk.
+var finishReasonKey = []byte(`"finish_reason"`)
+
+// sseCompletionSignal is the chunk shape the completeness scan needs. Only
+// choices are decoded; everything else (usage, id, model) is ignored, so a
+// provider's extra fields never affect the check.
+type sseCompletionSignal struct {
+	Choices []struct {
+		FinishReason *string `json:"finish_reason"`
+	} `json:"choices"`
+}
+
 func ReadSSE(ctx context.Context, reader io.Reader, label string, consume func(eventType string, data []byte) error) error {
 	bufp := sseLineBufferPool.Get().(*[]byte)
 	defer func() {
@@ -168,4 +186,33 @@ func RandomID() string {
 		return strconv.FormatInt(time.Now().UnixNano(), 10)
 	}
 	return hex.EncodeToString(value)
+}
+
+// CompletionSignal reports whether one SSE line ends a Chat Completions
+// stream: either a [DONE] sentinel or a chunk whose choices carry a non-empty
+// finish_reason. Only data lines count; comments and other fields never
+// complete a stream. The JSON decode runs only on lines that contain the
+// field, so content chunks (which carry a null finish_reason) are not decoded.
+func CompletionSignal(line []byte) bool {
+	payload, ok := bytes.CutPrefix(line, sseDataPrefix)
+	if !ok {
+		return false
+	}
+	payload = bytes.TrimSpace(payload)
+	if bytes.Equal(payload, sseDoneBytes) {
+		return true
+	}
+	if !bytes.Contains(payload, finishReasonKey) {
+		return false
+	}
+	var chunk sseCompletionSignal
+	if err := json.Unmarshal(payload, &chunk); err != nil {
+		return false
+	}
+	for _, c := range chunk.Choices {
+		if c.FinishReason != nil && *c.FinishReason != "" {
+			return true
+		}
+	}
+	return false
 }

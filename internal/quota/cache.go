@@ -27,13 +27,25 @@ func cacheKey(provider, identity string) string {
 // Put stores a snapshot, replacing any prior state for the same credential.
 // An empty provider or identity is ignored: without both, a snapshot cannot
 // be attributed to an account and would be unreachable through Get.
-func (c *Cache) Put(snapshot AccountSnapshot) {
+//
+// It reports whether the snapshot was stored. A snapshot observed strictly
+// earlier than the one already held is rejected: a slow poll that started
+// before a fresher observation must not resurrect stale quota state. Zero
+// timestamps (a fetch that reported none) keep replace-always semantics.
+func (c *Cache) Put(snapshot AccountSnapshot) bool {
 	if snapshot.Provider == "" || snapshot.Identity == "" {
-		return
+		return false
 	}
+	key := cacheKey(snapshot.Provider, snapshot.Identity)
 	c.mu.Lock()
-	c.snapshots[cacheKey(snapshot.Provider, snapshot.Identity)] = snapshot
-	c.mu.Unlock()
+	defer c.mu.Unlock()
+	if prev, ok := c.snapshots[key]; ok &&
+		!prev.ObservedAt.IsZero() && !snapshot.ObservedAt.IsZero() &&
+		snapshot.ObservedAt.Before(prev.ObservedAt) {
+		return false
+	}
+	c.snapshots[key] = snapshot
+	return true
 }
 
 // Get returns the snapshot for one credential.

@@ -17,6 +17,15 @@ type TokenManager struct {
 	mu               sync.Mutex
 	deadAccessToken  string
 	deadRefreshToken string
+	// pending is a rotated credential whose persistence failed. It is retried
+	// from memory on the next call so the superseded refresh token is never
+	// spent twice upstream. prevAccess/prevRefresh are the pair it rotated
+	// from: while the store still holds either pair, the rotation is ours to
+	// persist; once the store moves to a third pair (a fresh login), the
+	// pending rotation is discarded instead of clobbering it.
+	pending     *provider.Credentials
+	prevAccess  string
+	prevRefresh string
 }
 
 func NewTokenManager(store provider.CredStore) *TokenManager {
@@ -45,6 +54,23 @@ func (m *TokenManager) refresh(ctx context.Context, previousAccessToken string, 
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
+	if m.pending != nil {
+		creds := m.store.Get()
+		samePair := creds.AccessToken == m.pending.AccessToken && creds.RefreshToken == m.pending.RefreshToken
+		prevPair := creds.AccessToken == m.prevAccess && creds.RefreshToken == m.prevRefresh && m.prevRefresh != ""
+		if samePair || prevPair {
+			pending := *m.pending
+			if err := m.store.Put(pending); err != nil {
+				return pending, fmt.Errorf("persist refreshed Codex credentials: %w", err)
+			}
+			m.pending = nil
+			return pending, nil
+		}
+		// The store holds a third pair (a fresh login) or nothing: discard
+		// the pending rotation and fall through with what the store has now.
+		m.pending = nil
+	}
+
 	creds := m.store.Get()
 	if forced {
 		if previousAccessToken != "" && creds.AccessToken != previousAccessToken {
@@ -71,6 +97,7 @@ func (m *TokenManager) refresh(ctx context.Context, previousAccessToken string, 
 		}
 		return creds, err
 	}
+	prevAccess, prevRefresh := creds.AccessToken, creds.RefreshToken
 	creds.AccessToken = tok.AccessToken
 	creds.ExpiresAt = tok.ExpiresAt
 	if tok.RefreshToken != "" {
@@ -85,6 +112,9 @@ func (m *TokenManager) refresh(ctx context.Context, previousAccessToken string, 
 		}
 	}
 	if err := m.store.Put(creds); err != nil {
+		rotated := creds
+		m.pending = &rotated
+		m.prevAccess, m.prevRefresh = prevAccess, prevRefresh
 		return creds, fmt.Errorf("persist refreshed Codex credentials: %w", err)
 	}
 	return creds, nil

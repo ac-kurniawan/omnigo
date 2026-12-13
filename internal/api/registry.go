@@ -16,6 +16,9 @@ import (
 type providerRegistry struct {
 	store     *vault.Store
 	transport *http.Transport
+	// managers survives rebuilds so a rebuilt provider reuses the TokenManager
+	// that owns an account's rotating refresh token.
+	managers sync.Map
 
 	mu        sync.RWMutex
 	cfg       *config.Config
@@ -26,6 +29,14 @@ type providerRegistry struct {
 	quotaCache *quota.Cache
 }
 
+func quotaConfigOf(pc config.Provider) provider.QuotaConfig {
+	return provider.QuotaConfig{
+		MonthlyCredits: pc.Quota.MonthlyCredits,
+		FiveHourCap:    pc.Quota.FiveHourCap,
+		WeeklyCap:      pc.Quota.WeeklyCap,
+	}
+}
+
 type registryEntry struct {
 	typ            string
 	baseURL        string
@@ -33,6 +44,12 @@ type registryEntry struct {
 	streamTimeout  time.Duration
 	maxConcurrency int
 	p              provider.Provider
+	// quota is the unwrapped concrete provider, kept so quota interfaces stay
+	// reachable behind a concurrency limit.
+	quota provider.Provider
+	// quotaConfig is the cap set the concrete provider was built with; a change
+	// must rebuild it or quota math keeps the previous caps.
+	quotaConfig provider.QuotaConfig
 }
 
 func newProviderRegistry(store *vault.Store) *providerRegistry {
@@ -97,16 +114,16 @@ func (r *providerRegistry) ensure(cfg *config.Config) {
 	for _, pc := range cfg.Providers {
 		timeout := pc.ParsedTimeout(timeouts.Request)
 		streamTimeout := pc.ParsedStreamTimeout(timeouts.Stream)
-		if prev, ok := r.providers[pc.Name]; ok && prev.typ == pc.Type && prev.baseURL == pc.BaseURL && prev.timeout == timeout && prev.streamTimeout == streamTimeout && prev.maxConcurrency == pc.MaxConcurrency {
+		if prev, ok := r.providers[pc.Name]; ok && prev.typ == pc.Type && prev.baseURL == pc.BaseURL && prev.timeout == timeout && prev.streamTimeout == streamTimeout && prev.maxConcurrency == pc.MaxConcurrency && prev.quotaConfig == quotaConfigOf(pc) {
 			entries[pc.Name] = prev
 			continue
 		}
-		p, err := buildProvider(pc, r.store, r.transport, timeouts)
+		p, unwrapped, err := buildProvider(pc, r.store, r.transport, timeouts, &r.managers)
 		if err != nil {
 			continue
 		}
-		r.observeQuota(p)
-		entries[pc.Name] = registryEntry{typ: pc.Type, baseURL: pc.BaseURL, timeout: timeout, streamTimeout: streamTimeout, maxConcurrency: pc.MaxConcurrency, p: p}
+		r.observeQuota(unwrapped)
+		entries[pc.Name] = registryEntry{typ: pc.Type, baseURL: pc.BaseURL, timeout: timeout, streamTimeout: streamTimeout, maxConcurrency: pc.MaxConcurrency, p: p, quota: unwrapped, quotaConfig: quotaConfigOf(pc)}
 	}
 	r.providers = entries
 	r.cfg = cfg
@@ -119,6 +136,28 @@ func (r *providerRegistry) ensure(cfg *config.Config) {
 // The observer is push-based and holds no reference to the registry, so a
 // provider instance that survives a config reload keeps feeding the same
 // cache.
+// quotaProviderFor returns the unwrapped concrete provider for a registry
+// entry, falling back to the serving provider for entries built before the
+// split (and for manually constructed test entries).
+func (r *providerRegistry) quotaProviderFor(cfg *config.Config, name string) (provider.Provider, bool) {
+	if cfg != nil {
+		r.ensure(cfg)
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	entry, ok := r.providers[name]
+	if !ok {
+		return nil, false
+	}
+	if entry.quota != nil {
+		return entry.quota, true
+	}
+	if entry.p == nil {
+		return nil, false
+	}
+	return entry.p, true
+}
+
 func (r *providerRegistry) observeQuota(p provider.Provider) {
 	if r.quotaCache == nil {
 		return
@@ -129,5 +168,5 @@ func (r *providerRegistry) observeQuota(p provider.Provider) {
 	if !ok {
 		return
 	}
-	observer.SetQuotaObserver(r.quotaCache.Put)
+	observer.SetQuotaObserver(func(s quota.AccountSnapshot) { _ = r.quotaCache.Put(s) })
 }
