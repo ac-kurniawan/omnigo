@@ -157,6 +157,11 @@ func (p *Provider) setCommonHeaders(httpReq *http.Request, sessionID string) {
 }
 
 func (p *Provider) chatCompletions(ctx context.Context, req provider.ChatRequest, token string, creds provider.Credentials, w http.ResponseWriter) error {
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	guard := provider.NewIdleGuard(p.idle, provider.StreamBudget(p.streamTimeout, req.Stream), func() { cancel(provider.ErrUpstreamStall) })
+	defer guard.Stop()
+
 	sessionID := stableSessionID(ctx, req)
 	body, err := req.Body()
 	if err != nil {
@@ -177,11 +182,7 @@ func (p *Provider) chatCompletions(ctx context.Context, req provider.ChatRequest
 	httpReq.Header.Set("Authorization", "Bearer "+token)
 	p.setCommonHeaders(httpReq, sessionID)
 
-	client := p.client
-	if req.Stream {
-		client = p.stream
-	}
-	resp, err := client.Do(httpReq)
+	resp, err := provider.ClientFor(p.stream, p.client, req.Stream).Do(httpReq)
 	if err != nil {
 		return guard.Err(err)
 	}
@@ -219,6 +220,11 @@ func applyChatEffort(body []byte, level string) ([]byte, error) {
 }
 
 func (p *Provider) chatMessages(ctx context.Context, req provider.ChatRequest, token string, creds provider.Credentials, w http.ResponseWriter) error {
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	guard := provider.NewIdleGuard(p.idle, provider.StreamBudget(p.streamTimeout, req.Stream), func() { cancel(provider.ErrUpstreamStall) })
+	defer guard.Stop()
+
 	sessionID := stableSessionID(ctx, req)
 	msgBody, err := toAnthropicMessagesBody(req)
 	if err != nil {
@@ -235,11 +241,7 @@ func (p *Provider) chatMessages(ctx context.Context, req provider.ChatRequest, t
 	httpReq.Header.Set("anthropic-version", anthropicVersion)
 	p.setCommonHeaders(httpReq, sessionID)
 
-	client := p.client
-	if req.Stream {
-		client = p.stream
-	}
-	resp, err := client.Do(httpReq)
+	resp, err := provider.ClientFor(p.stream, p.client, req.Stream).Do(httpReq)
 	if err != nil {
 		return guard.Err(err)
 	}
@@ -263,6 +265,13 @@ func (p *Provider) chatMessages(ctx context.Context, req provider.ChatRequest, t
 }
 
 func (p *Provider) chatResponses(ctx context.Context, req provider.ChatRequest, token string, creds provider.Credentials, w http.ResponseWriter) error {
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	// Responses always streams upstream, but a buffered client request is
+	// bounded by its client deadline, so the budget follows the client.
+	guard := provider.NewIdleGuard(p.idle, provider.StreamBudget(p.streamTimeout, req.Stream), func() { cancel(provider.ErrUpstreamStall) })
+	defer guard.Stop()
+
 	sessionID := stableSessionID(ctx, req)
 	responsesPayload, err := codex.ToResponsesRequest(req)
 	if err != nil {
@@ -294,7 +303,7 @@ func (p *Provider) chatResponses(ctx context.Context, req provider.ChatRequest, 
 	httpReq.Header.Set("Authorization", "Bearer "+token)
 	p.setCommonHeaders(httpReq, sessionID)
 
-	resp, err := p.stream.Do(httpReq)
+	resp, err := provider.ClientFor(p.stream, p.client, req.Stream).Do(httpReq)
 	if err != nil {
 		return guard.Err(err)
 	}
