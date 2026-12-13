@@ -48,9 +48,7 @@ func TestFetchModelsFallsBackWhenUpstreamEmpty(t *testing.T) {
 		w.Write([]byte(`{}`))
 	}))
 	defer srv.Close()
-	baseURL = srv.URL
-
-	ids, err := fetchModels(context.Background(), "tok", "proj-1")
+	ids, err := (&Provider{baseURL: srv.URL}).fetchModels(context.Background(), "tok", "proj-1")
 	if err != nil {
 		t.Fatalf("fetchModels: %v", err)
 	}
@@ -78,9 +76,7 @@ func TestFetchModelsPassesProject(t *testing.T) {
 		w.Write([]byte(`{"models":{"gemini-3.7-flash-medium":{}}}`))
 	}))
 	defer srv.Close()
-	baseURL = srv.URL
-
-	_, err := fetchModels(context.Background(), "tok", "my-gcp-project")
+	_, err := (&Provider{baseURL: srv.URL}).fetchModels(context.Background(), "tok", "my-gcp-project")
 	if err != nil {
 		t.Fatalf("fetchModels: %v", err)
 	}

@@ -87,7 +87,7 @@ type Server struct {
 	// exchange/discover are injectable OAuth seams (defaults to the
 	// antigravity package); tests override them with fakes.
 	exchange         func(r *http.Request, code, redirectURI string) (*antigravity.Token, error)
-	discover         func(r *http.Request, accessToken string) (string, error)
+	discover         func(r *http.Request, baseURL, accessToken string) (string, error)
 	discoverIdentity func(r *http.Request, accessToken string) (antigravity.Identity, error)
 
 	// codexExchange is the injectable token-exchange seam for the Codex
@@ -420,8 +420,8 @@ func newServer(getCfg func() *config.Config, store *vault.Store, mutate config.M
 	s.exchange = func(r *http.Request, code, redirectURI string) (*antigravity.Token, error) {
 		return antigravity.ExchangeCode(r.Context(), code, redirectURI)
 	}
-	s.discover = func(r *http.Request, accessToken string) (string, error) {
-		return antigravity.DiscoverProject(r.Context(), accessToken)
+	s.discover = func(r *http.Request, baseURL, accessToken string) (string, error) {
+		return antigravity.DiscoverProjectAt(r.Context(), baseURL, accessToken)
 	}
 	s.discoverIdentity = func(r *http.Request, accessToken string) (antigravity.Identity, error) {
 		return antigravity.DiscoverIdentity(r.Context(), accessToken)

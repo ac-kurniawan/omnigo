@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ac-kurniawan/omnigo/internal/config"
 	"github.com/ac-kurniawan/omnigo/internal/quota"
@@ -51,7 +52,7 @@ func TestRefreshQuotaUpdatesCacheAndReturnsSnapshot(t *testing.T) {
 	reg := newProviderRegistry(store)
 	cfg := &config.Config{Providers: []config.Provider{{Name: "cx", Type: "codex"}}}
 	qp := &quotaTestProvider{snapshot: quota.AccountSnapshot{Status: quota.StatusAvailable}}
-	reg.providers["cx"] = registryEntry{p: qp}
+	reg.providers["cx"] = registryEntry{p: qp, quota: qp}
 	reg.cfg = cfg
 
 	cache := quota.NewCache()
@@ -92,5 +93,46 @@ func TestRouterRegistersQuotaEndpoints(t *testing.T) {
 	}
 	if !strings.Contains(rr.Body.String(), `"provider":"cx"`) {
 		t.Fatalf("body = %s", rr.Body.String())
+	}
+}
+
+// When a slow refresh finishes after a fresher observation, the handler must
+// answer with the retained snapshot, not echo the stale one it just fetched.
+func TestRefreshQuotaReturnsRetainedSnapshotWhenFetchIsStale(t *testing.T) {
+	store := vault.NewMemoryStore(&vault.Vault{
+		ProviderAccounts: map[string][]vault.ProviderSecret{
+			"cx": {{AccountID: "a", Email: "a@x.com"}},
+		},
+	})
+	reg := newProviderRegistry(store)
+	cfg := &config.Config{Providers: []config.Provider{{Name: "cx", Type: "codex"}}}
+	stale := time.Unix(1_700_000_000, 0)
+	qp := &quotaTestProvider{snapshot: quota.AccountSnapshot{Status: quota.StatusExhausted, ObservedAt: stale}}
+	reg.providers["cx"] = registryEntry{p: qp, quota: qp}
+	reg.cfg = cfg
+
+	cache := quota.NewCache()
+	fresh := quota.AccountSnapshot{
+		Provider: "cx", Identity: "a:a@x.com", Status: quota.StatusAvailable,
+		ObservedAt: stale.Add(time.Minute),
+	}
+	if !cache.Put(fresh) {
+		t.Fatal("seed Put rejected")
+	}
+
+	h := handleRefreshQuota(func() *config.Config { return cfg }, reg, cache)
+	req := httptest.NewRequest(http.MethodPost, "/internal/refresh-quota/cx/a:a@x.com", nil)
+	req.SetPathValue("provider", "cx")
+	req.SetPathValue("identity", "a:a@x.com")
+	rr := httptest.NewRecorder()
+	h.ServeHTTP(rr, req)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("status = %d, body = %s", rr.Code, rr.Body.String())
+	}
+	if !strings.Contains(rr.Body.String(), `"status":"available"`) {
+		t.Fatalf("body = %s, want the retained available snapshot", rr.Body.String())
+	}
+	if got, _ := cache.Get("cx", "a:a@x.com"); got.Status != quota.StatusAvailable {
+		t.Fatalf("cache = %+v, want available retained", got)
 	}
 }

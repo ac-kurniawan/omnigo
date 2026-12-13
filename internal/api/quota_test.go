@@ -16,7 +16,10 @@ type quotaTestProvider struct {
 	snapshot quota.AccountSnapshot
 	err      error
 	drains   map[string]time.Duration
+	observer func(quota.AccountSnapshot)
 }
+
+func (q *quotaTestProvider) SetQuotaObserver(fn func(quota.AccountSnapshot)) { q.observer = fn }
 
 func (q *quotaTestProvider) FetchQuota(ctx context.Context, account provider.Credentials) (quota.AccountSnapshot, error) {
 	return q.snapshot, q.err
@@ -43,8 +46,10 @@ func TestQuotaTargetsListsOnlyQuotaCapableProviders(t *testing.T) {
 			{Name: "without-quota", Type: "plain-type"},
 		},
 	}
-	reg.providers["with-quota"] = registryEntry{p: &quotaTestProvider{}}
-	reg.providers["without-quota"] = registryEntry{p: &fakeProvider{}}
+	qp := &quotaTestProvider{}
+	reg.providers["with-quota"] = registryEntry{p: qp, quota: qp}
+	fp := &fakeProvider{}
+	reg.providers["without-quota"] = registryEntry{p: fp, quota: fp}
 	reg.cfg = cfg
 
 	// Register the test type so provider.Get recognizes it.
@@ -73,7 +78,7 @@ func TestQuotaFetchReusesCachedProviderInstance(t *testing.T) {
 	reg := newProviderRegistry(store)
 	cfg := &config.Config{Providers: []config.Provider{{Name: "cx", Type: "codex"}}}
 	qp := &quotaTestProvider{snapshot: quota.AccountSnapshot{Status: quota.StatusAvailable}}
-	reg.providers["cx"] = registryEntry{p: qp}
+	reg.providers["cx"] = registryEntry{p: qp, quota: qp}
 	reg.cfg = cfg
 
 	fetch := reg.quotaFetch(func() *config.Config { return cfg })
@@ -91,7 +96,7 @@ func TestQuotaDrainerCoolsAccount(t *testing.T) {
 	reg := newProviderRegistry(store)
 	cfg := &config.Config{Providers: []config.Provider{{Name: "cx", Type: "codex"}}}
 	qp := &quotaTestProvider{}
-	reg.providers["cx"] = registryEntry{p: qp}
+	reg.providers["cx"] = registryEntry{p: qp, quota: qp}
 	reg.cfg = cfg
 
 	drain := reg.quotaDrainer(func() *config.Config { return cfg })

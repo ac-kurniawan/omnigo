@@ -379,3 +379,65 @@ func TestDefaultJitterIsBoundedByTenPercent(t *testing.T) {
 		t.Fatalf("jitter(0) = %s, want 0", got)
 	}
 }
+
+// A slow poll whose fetch started before a fresher observation landed must
+// not overwrite the fresher snapshot or drain the account.
+func TestSyncerStaleExhaustedSnapshotDoesNotReplaceOrDrain(t *testing.T) {
+	cache := NewCache()
+	drainer := &recordingDrainer{}
+	sink := &recordingSink{}
+	now := time.Unix(2_000_000_000, 0)
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var startOnce sync.Once
+	s := NewSyncer(Options{
+		Cache:     cache,
+		Targets:   fixedTargets(Target{Provider: "cx", Identity: "a"}),
+		Drainer:   drainer,
+		Sink:      sink,
+		AutoDrain: func() bool { return true },
+		Now:       func() time.Time { return now },
+		Fetch: func(context.Context, string, string) (AccountSnapshot, error) {
+			startOnce.Do(func() { close(started) })
+			<-release
+			return AccountSnapshot{
+				Provider: "cx", Identity: "a", Status: StatusExhausted, Reason: "primary",
+				ObservedAt: now,
+				Windows:    []Window{{Name: "primary", UsedPercent: 100, ResetAt: now.Add(time.Hour)}},
+			}, nil
+		},
+	})
+
+	pollDone := make(chan struct{})
+	go func() {
+		s.PollOnce(context.Background())
+		close(pollDone)
+	}()
+	<-started
+
+	// A fresher available observation lands while the poll is blocked.
+	fresh := AccountSnapshot{
+		Provider: "cx", Identity: "a", Status: StatusAvailable,
+		ObservedAt: now.Add(time.Minute),
+		Windows:    []Window{{Name: "primary", UsedPercent: 1, ResetAt: now.Add(2 * time.Hour)}},
+	}
+	if !cache.Put(fresh) {
+		t.Fatal("fresh Put rejected")
+	}
+	close(release)
+	<-pollDone
+
+	got, ok := cache.Get("cx", "a")
+	if !ok {
+		t.Fatal("snapshot missing")
+	}
+	if got.Status != StatusAvailable {
+		t.Fatalf("status = %q, want available (stale exhausted must not replace)", got.Status)
+	}
+	if calls := drainer.calls(); len(calls) != 0 {
+		t.Fatalf("stale snapshot drained the account: %+v", calls)
+	}
+	if sink.count() != 0 {
+		t.Fatalf("stale snapshot recorded %d metric samples, want 0", sink.count())
+	}
+}

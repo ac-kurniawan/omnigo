@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"net/http"
@@ -69,15 +70,17 @@ func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) { re
 type closeTrackingBody struct {
 	io.Reader
 	closed atomic.Bool
+	closes atomic.Int32
 }
 
 func (b *closeTrackingBody) Close() error {
 	b.closed.Store(true)
+	b.closes.Add(1)
 	return nil
 }
 
 func TestChatCompletionClosesUpstreamResponseBody(t *testing.T) {
-	saved := UnaryClient().Transport
+	saved := UnaryTransport()
 	t.Cleanup(func() { SetHTTPTransport(saved) })
 	body := &closeTrackingBody{Reader: strings.NewReader(`data: {"candidates":[{"content":{"parts":[{"text":"ok"}]},"finishReason":"STOP"}]}` + "\n\n")}
 	transport := roundTripFunc(func(*http.Request) (*http.Response, error) {
@@ -99,7 +102,7 @@ func TestChatCompletionClosesUpstreamResponseBody(t *testing.T) {
 // attempt instead. Content that arrived is a different case: the client already
 // has it, and the stream is closed with a finish reason.
 func TestStreamEndsWithoutFinishReasonIsIncomplete(t *testing.T) {
-	saved := UnaryClient().Transport
+	saved := UnaryTransport()
 	t.Cleanup(func() { SetHTTPTransport(saved) })
 	body := io.NopCloser(strings.NewReader(""))
 	transport := roundTripFunc(func(*http.Request) (*http.Response, error) {
@@ -123,7 +126,7 @@ func TestStreamEndsWithoutFinishReasonIsIncomplete(t *testing.T) {
 // A mid-stream connection reset is the same failure: bytes already delivered,
 // then the socket dies. It must surface as an error, not a finished answer.
 func TestStreamReaderErrorIsIncomplete(t *testing.T) {
-	saved := UnaryClient().Transport
+	saved := UnaryTransport()
 	t.Cleanup(func() { SetHTTPTransport(saved) })
 	body := io.NopCloser(io.MultiReader(
 		strings.NewReader("data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"partial\"}]}}]}\n\n"),
@@ -150,7 +153,7 @@ func (r errReader) Read([]byte) (int, error) { return 0, r.err }
 // The non-streaming path aggregates the same SSE feed. A feed that closes
 // after content is a usable answer; a feed that closes with nothing is not.
 func TestCompleteEndsWithoutFinishReasonIsIncomplete(t *testing.T) {
-	saved := UnaryClient().Transport
+	saved := UnaryTransport()
 	t.Cleanup(func() { SetHTTPTransport(saved) })
 	body := io.NopCloser(strings.NewReader(""))
 	transport := roundTripFunc(func(*http.Request) (*http.Response, error) {
@@ -168,7 +171,7 @@ func TestCompleteEndsWithoutFinishReasonIsIncomplete(t *testing.T) {
 }
 
 func TestCompleteWithContentAndNoFinishReasonSucceeds(t *testing.T) {
-	saved := UnaryClient().Transport
+	saved := UnaryTransport()
 	t.Cleanup(func() { SetHTTPTransport(saved) })
 	body := io.NopCloser(strings.NewReader("data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"partial\"}]}}]}\n\n"))
 	transport := roundTripFunc(func(*http.Request) (*http.Response, error) {
@@ -190,7 +193,7 @@ func TestCompleteWithContentAndNoFinishReasonSucceeds(t *testing.T) {
 }
 
 func TestStreamWithContentAndNoFinishReasonCompletes(t *testing.T) {
-	saved := UnaryClient().Transport
+	saved := UnaryTransport()
 	t.Cleanup(func() { SetHTTPTransport(saved) })
 	body := io.NopCloser(strings.NewReader("data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"partial\"}]}}]}\n\n"))
 	transport := roundTripFunc(func(*http.Request) (*http.Response, error) {
@@ -217,7 +220,7 @@ func TestStreamWithContentAndNoFinishReasonCompletes(t *testing.T) {
 // dropping it ends the answer wherever the thought happened to be. The bound
 // is 50 MiB, so a frame past the old 4 MiB cap still has to come through.
 func TestStreamSurvivesSSELinePastFourMegabytes(t *testing.T) {
-	saved := UnaryClient().Transport
+	saved := UnaryTransport()
 	t.Cleanup(func() { SetHTTPTransport(saved) })
 	// The thought is a run of one byte, so the frame is streamed rather than
 	// materialised: strings.Repeat would pin the whole line twice.
@@ -256,7 +259,7 @@ func (r repeatReader) Read(p []byte) (int, error) {
 }
 
 func TestEmptyStreamWithoutFinishReasonIsIncomplete(t *testing.T) {
-	saved := UnaryClient().Transport
+	saved := UnaryTransport()
 	t.Cleanup(func() { SetHTTPTransport(saved) })
 	body := io.NopCloser(strings.NewReader("data: {\"candidates\":[]}\n\n"))
 	transport := roundTripFunc(func(*http.Request) (*http.Response, error) {
@@ -416,7 +419,9 @@ func TestDiscoverProject(t *testing.T) {
 		w.Write([]byte(`{"cloudaicompanionProject":{"id":"proj-42"}}`))
 	}))
 	defer srv.Close()
-	baseURL = srv.URL
+	origURL := BaseURL()
+	SetBaseURL(srv.URL)
+	t.Cleanup(func() { SetBaseURL(origURL) })
 
 	pid, err := DiscoverProject(context.Background(), "tok")
 	if err != nil {
@@ -435,7 +440,9 @@ func TestDiscoverProjectStringField(t *testing.T) {
 		w.Write([]byte(`{"cloudaicompanionProject":"proj-string-99"}`))
 	}))
 	defer srv.Close()
-	baseURL = srv.URL
+	origURL := BaseURL()
+	SetBaseURL(srv.URL)
+	t.Cleanup(func() { SetBaseURL(origURL) })
 
 	pid, err := DiscoverProject(context.Background(), "tok")
 	if err != nil {
@@ -469,7 +476,9 @@ func TestDiscoverProjectWithOnboardRetry(t *testing.T) {
 		http.NotFound(w, r)
 	}))
 	defer srv.Close()
-	baseURL = srv.URL
+	origURL := BaseURL()
+	SetBaseURL(srv.URL)
+	t.Cleanup(func() { SetBaseURL(origURL) })
 
 	pid, err := DiscoverProject(context.Background(), "tok")
 	if err != nil {
@@ -1109,7 +1118,7 @@ func TestChatLogsWarningOnUpstreamError(t *testing.T) {
 	log.SetOutput(&buf)
 	t.Cleanup(func() { log.SetOutput(old) })
 
-	saved := UnaryClient().Transport
+	saved := UnaryTransport()
 	t.Cleanup(func() { SetHTTPTransport(saved) })
 	body := io.NopCloser(strings.NewReader(`upstream exploded: token=abc123secret`))
 	transport := roundTripFunc(func(*http.Request) (*http.Response, error) {
@@ -1139,7 +1148,7 @@ func TestChatLogsWarningOnAuthStatusBeforeRefresh(t *testing.T) {
 	log.SetOutput(&buf)
 	t.Cleanup(func() { log.SetOutput(old) })
 
-	saved := UnaryClient().Transport
+	saved := UnaryTransport()
 	t.Cleanup(func() { SetHTTPTransport(saved) })
 	body := io.NopCloser(strings.NewReader(`{"error":{"code":401,"message":"UNAUTHENTICATED: token=abc123secret"}}`))
 	transport := roundTripFunc(func(*http.Request) (*http.Response, error) {
@@ -1192,5 +1201,167 @@ func TestChatMapsBasePlusEffortToTheUpstreamModelID(t *testing.T) {
 	}
 	if body.Model != "gemini-3.7-flash-high" {
 		t.Fatalf("reply model = %q, want the target's display id", body.Model)
+	}
+}
+
+// Two provider instances rebuilt from the same account must share one TokenManager
+// through Config.TokenManagers, so a rotating refresh token is spent once.
+func TestSharedTokenManagersAcrossInstancesRotateOnce(t *testing.T) {
+	oldURL := tokenURL
+	t.Cleanup(func() { tokenURL = oldURL })
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := calls.Add(1)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"access_token":  fmt.Sprintf("at-%d", n),
+			"refresh_token": fmt.Sprintf("rt-%d", n),
+			"expires_in":    3600,
+		})
+	}))
+	defer server.Close()
+	tokenURL = server.URL
+
+	acct := provider.Credentials{
+		AccessToken: "at-old", RefreshToken: "rt-old",
+		UserID: "user-1", ProjectID: "proj-1",
+		ExpiresAt: time.Now().Add(time.Minute),
+	}
+	store := &testMemoryCredStore{creds: acct}
+	shared := &sync.Map{}
+	p1 := New(provider.Config{Name: "agy", TokenManagers: shared}, store).(*Provider)
+	p2 := New(provider.Config{Name: "agy", TokenManagers: shared}, store).(*Provider)
+
+	var wg sync.WaitGroup
+	errs := make(chan error, 8)
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		p := p1
+		if i%2 == 1 {
+			p = p2
+		}
+		go func(p *Provider) {
+			defer wg.Done()
+			creds, err := p.tokenManager(acct).EnsureFreshToken(context.Background())
+			if err != nil {
+				errs <- err
+				return
+			}
+			if creds.AccessToken != "at-1" {
+				errs <- fmt.Errorf("creds access = %q, want at-1", creds.AccessToken)
+			}
+		}(p)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Error(err)
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("refresh calls = %d, want 1", calls.Load())
+	}
+	if got := store.Get().AccessToken; got != "at-1" {
+		t.Fatalf("stored access token = %q, want at-1", got)
+	}
+}
+
+// Two configured Antigravity providers must never redirect each other's
+// generation traffic: the base URL is per-instance state.
+func TestTwoProvidersKeepSeparateBaseURLs(t *testing.T) {
+	var hitsA, hitsB atomic.Int32
+	sse := func(hits *atomic.Int32) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			hits.Add(1)
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = w.Write([]byte("data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"ok\"}]},\"finishReason\":\"STOP\"}]}\n\n"))
+		}
+	}
+	srvA := httptest.NewServer(sse(&hitsA))
+	defer srvA.Close()
+	srvB := httptest.NewServer(sse(&hitsB))
+	defer srvB.Close()
+
+	creds := provider.Credentials{AccessToken: "token", ProjectID: "p", ExpiresAt: time.Now().Add(time.Hour)}
+	mk := func(name, url string) *Provider {
+		return New(provider.Config{Name: name, BaseURL: url}, staticStore{creds}).(*Provider)
+	}
+	pa := mk("a", srvA.URL)
+	pb := mk("b", srvB.URL)
+
+	var wg sync.WaitGroup
+	errs := make(chan error, 2)
+	for _, p := range []*Provider{pa, pb} {
+		wg.Add(1)
+		go func(p *Provider) {
+			defer wg.Done()
+			if err := p.ChatCompletion(context.Background(), provider.ChatRequest{Model: "gemini", Messages: []provider.Message{{Role: "user", Content: "hi"}}}, httptest.NewRecorder()); err != nil {
+				errs <- err
+			}
+		}(p)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Error(err)
+	}
+	if hitsA.Load() != 1 || hitsB.Load() != 1 {
+		t.Fatalf("hits A=%d B=%d, want 1/1", hitsA.Load(), hitsB.Load())
+	}
+}
+
+// A 401 without a refresh token must still close the upstream body.
+func TestChatClosesAuthErrorBodyWithoutRefreshToken(t *testing.T) {
+	var bodies []*closeTrackingBody
+	transport := roundTripFunc(func(*http.Request) (*http.Response, error) {
+		body := &closeTrackingBody{Reader: strings.NewReader(`{"error":"unauthorized"}`)}
+		bodies = append(bodies, body)
+		return &http.Response{StatusCode: http.StatusUnauthorized, Header: make(http.Header), Body: body}, nil
+	})
+	creds := provider.Credentials{AccessToken: "token", ProjectID: "p", ExpiresAt: time.Now().Add(time.Hour)}
+	p := New(provider.Config{Name: "agy", BaseURL: "https://example.invalid", Transport: transport}, staticStore{creds})
+	err := p.ChatCompletion(context.Background(), provider.ChatRequest{Model: "gemini", Messages: []provider.Message{{Role: "user", Content: "hi"}}}, httptest.NewRecorder())
+	if err == nil || !strings.Contains(err.Error(), "status 401") {
+		t.Fatalf("err = %v, want status 401", err)
+	}
+	if len(bodies) != 1 {
+		t.Fatalf("bodies = %d, want 1", len(bodies))
+	}
+	if got := bodies[0].closes.Load(); got != 1 {
+		t.Fatalf("401 response body closes = %d, want exactly 1", got)
+	}
+}
+
+// 401 -> refresh -> 401: both attempt bodies must close exactly on their paths.
+func TestChatClosesBothAuthErrorBodiesAfterRefresh(t *testing.T) {
+	oldURL := tokenURL
+	t.Cleanup(func() { tokenURL = oldURL })
+	tokenSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"access_token":  "at-new",
+			"refresh_token": "rt-new",
+			"expires_in":    3600,
+		})
+	}))
+	defer tokenSrv.Close()
+	tokenURL = tokenSrv.URL
+
+	var bodies []*closeTrackingBody
+	transport := roundTripFunc(func(*http.Request) (*http.Response, error) {
+		body := &closeTrackingBody{Reader: strings.NewReader(`{"error":"unauthorized"}`)}
+		bodies = append(bodies, body)
+		return &http.Response{StatusCode: http.StatusUnauthorized, Header: make(http.Header), Body: body}, nil
+	})
+	creds := provider.Credentials{AccessToken: "at-old", RefreshToken: "rt-old", ProjectID: "p", ExpiresAt: time.Now().Add(time.Hour)}
+	p := New(provider.Config{Name: "agy", BaseURL: "https://example.invalid", Transport: transport}, staticStore{creds})
+	err := p.ChatCompletion(context.Background(), provider.ChatRequest{Model: "gemini", Messages: []provider.Message{{Role: "user", Content: "hi"}}}, httptest.NewRecorder())
+	if err == nil || !strings.Contains(err.Error(), "status 401") {
+		t.Fatalf("err = %v, want status 401", err)
+	}
+	if len(bodies) != 2 {
+		t.Fatalf("bodies = %d, want 2 (initial + refreshed retry)", len(bodies))
+	}
+	for i, b := range bodies {
+		if got := b.closes.Load(); got != 1 {
+			t.Fatalf("body %d closes = %d, want exactly 1", i, got)
+		}
 	}
 }

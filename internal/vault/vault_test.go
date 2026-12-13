@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"gopkg.in/yaml.v3"
@@ -170,5 +171,31 @@ func TestVaultUpsertSameAccountIDDifferentEmail(t *testing.T) {
 	}
 	if accounts[1].AccessToken != "tok-bob" {
 		t.Fatalf("expected bob untouched with tok-bob, got %q", accounts[1].AccessToken)
+	}
+}
+
+// An unreadable existing key file must not be replaced by a fresh key: doing so
+// makes every stored secret undecryptable.
+func TestResolveKeyDoesNotOverwriteUnreadableFile(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, ".secret.key")
+	if err := os.Mkdir(path, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("OMNIGO_SECRET_KEY", "")
+	t.Setenv("AIGO_SECRET_KEY", "")
+	_, err := ResolveKey("", path)
+	if err == nil {
+		t.Fatal("expected read key file error")
+	}
+	if !strings.Contains(err.Error(), "read key file") {
+		t.Fatalf("error = %v, want read key file", err)
+	}
+	info, statErr := os.Stat(path)
+	if statErr != nil {
+		t.Fatal(statErr)
+	}
+	if !info.IsDir() {
+		t.Fatalf("key path replaced: %v", info.Mode())
 	}
 }

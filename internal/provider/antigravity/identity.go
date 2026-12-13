@@ -5,9 +5,25 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"sync"
 )
 
 var userinfoURL = "https://openidconnect.googleapis.com/v1/userinfo"
+
+var userinfoMu sync.RWMutex
+
+func userinfoEndpoint() string {
+	userinfoMu.RLock()
+	defer userinfoMu.RUnlock()
+	return userinfoURL
+}
+
+// setUserinfoURLForTest overrides the userinfo endpoint under lock.
+func setUserinfoURLForTest(u string) {
+	userinfoMu.Lock()
+	defer userinfoMu.Unlock()
+	userinfoURL = u
+}
 
 type Identity struct {
 	AccountID string
@@ -15,12 +31,12 @@ type Identity struct {
 }
 
 func DiscoverIdentity(ctx context.Context, accessToken string) (Identity, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, userinfoURL, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, userinfoEndpoint(), nil)
 	if err != nil {
 		return Identity{}, err
 	}
 	req.Header.Set("Authorization", "Bearer "+accessToken)
-	resp, err := unaryClient.Do(req)
+	resp, err := doUnary(req)
 	if err != nil {
 		return Identity{}, err
 	}

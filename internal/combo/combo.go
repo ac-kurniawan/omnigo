@@ -129,14 +129,17 @@ func (c Combo) dispatchOnce(parent context.Context, started time.Time, target Ta
 	ctx, cancel := c.attemptContext(parent, started)
 	defer cancel()
 	err := dispatch(ctx, target)
+	// A dispatch that completed is a success even when the budget fired just
+	// after it returned: the response is whole, and discarding it for the
+	// deadline would lose a good answer.
+	if err == nil {
+		return nil
+	}
 	// Only a deadline of the context this combo created is the combo budget.
 	// An upstream that returns context.DeadlineExceeded on its own is a
 	// failure of that target and must still fail over.
 	if ctx.Err() == nil {
 		return err
-	}
-	if err == nil {
-		return ctx.Err()
 	}
 	return errors.Join(err, ctx.Err())
 }

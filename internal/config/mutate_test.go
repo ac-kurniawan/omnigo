@@ -1,8 +1,10 @@
 package config
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 )
 
@@ -215,5 +217,59 @@ func TestUpdateComboDisk(t *testing.T) {
 	}
 	if len(cfg.Combos[0].Targets) != 2 || cfg.Combos[0].Targets[1].Model != "gpt-4o-mini" {
 		t.Fatalf("combo targets = %+v", cfg.Combos[0].Targets)
+	}
+}
+
+// Concurrent mutations must serialize their read-modify-write transactions;
+// otherwise the last writer silently discards the others.
+func TestMutateConcurrentUpdatesAllSurvive(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, "config.yaml")
+	if err := os.WriteFile(p, []byte(mutateYAML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	const n = 8
+	start := make(chan struct{})
+	errs := make(chan error, n)
+	var wg sync.WaitGroup
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			<-start
+			errs <- Mutate(p, func(c *Config) error {
+				c.Providers = append(c.Providers, Provider{
+					Name: fmt.Sprintf("p-%d", i),
+					Type: "openai",
+				})
+				return nil
+			})
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatalf("Mutate: %v", err)
+		}
+	}
+
+	cfg, err := Load(p)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if got := len(cfg.Providers); got != n+1 {
+		t.Fatalf("providers = %d, want %d: %+v", got, n+1, cfg.Providers)
+	}
+	seen := map[string]bool{}
+	for _, pr := range cfg.Providers {
+		seen[pr.Name] = true
+	}
+	for i := 0; i < n; i++ {
+		if !seen[fmt.Sprintf("p-%d", i)] {
+			t.Fatalf("provider p-%d lost: %+v", i, seen)
+		}
 	}
 }

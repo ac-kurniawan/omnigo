@@ -1,6 +1,7 @@
 package config
 
 import (
+	"bytes"
 	"fmt"
 	"net/url"
 	"os"
@@ -426,6 +427,9 @@ func Load(path string) (*Config, error) {
 	b, err := os.ReadFile(path)
 	if err != nil {
 		return nil, fmt.Errorf("read config: %w", err)
+	}
+	if len(bytes.TrimSpace(b)) == 0 {
+		return nil, errEmptyConfig
 	}
 	var cfg Config
 	if err := yaml.Unmarshal(b, &cfg); err != nil {

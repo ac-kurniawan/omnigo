@@ -3,13 +3,22 @@ package config
 import (
 	"fmt"
 	"os"
+	"sync"
 
 	"gopkg.in/yaml.v3"
 )
 
+// mutateMu serializes the whole read → callback → validate → write transaction.
+// Without it two concurrent callers both read the same document and the last
+// rename silently discards the other's change.
+var mutateMu sync.Mutex
+
 // Mutate reads config.yaml, applies fn, validates the result, and writes it
 // back. Used for model-list caching and provider/combo management.
 func Mutate(path string, fn func(*Config) error) error {
+	mutateMu.Lock()
+	defer mutateMu.Unlock()
+
 	b, err := os.ReadFile(path)
 	if err != nil {
 		return fmt.Errorf("read config: %w", err)
@@ -28,7 +37,7 @@ func Mutate(path string, fn func(*Config) error) error {
 	if err != nil {
 		return fmt.Errorf("marshal config: %w", err)
 	}
-	if err := os.WriteFile(path, out, 0o644); err != nil {
+	if err := WriteFileAtomic(path, out, 0o644); err != nil {
 		return fmt.Errorf("write config: %w", err)
 	}
 	return nil

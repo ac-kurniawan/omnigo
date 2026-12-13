@@ -3,11 +3,13 @@ package opencode
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ac-kurniawan/omnigo/internal/auth"
 	"github.com/ac-kurniawan/omnigo/internal/provider"
@@ -522,4 +524,176 @@ func TestUsageReportingAndErrorSanitization(t *testing.T) {
 			t.Fatalf("expected sanitized status error, got: %v", err)
 		}
 	})
+}
+
+// Silence past the provider idle window must surface as ErrUpstreamStall well
+// before the caller's own deadline, for every opencode protocol.
+func TestStalledUpstreamEndsEachProtocol(t *testing.T) {
+	for _, tc := range []struct{ name, model string }{
+		{"chat", "gpt-5"},
+		{"messages", "claude-haiku-5-5"},
+		{"responses", "gpt-5-codex"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			headers := make(chan struct{})
+			release := make(chan struct{})
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				w.WriteHeader(http.StatusOK)
+				w.(http.Flusher).Flush()
+				close(headers)
+				<-release
+			}))
+			defer upstream.Close()
+			defer func() {
+				select {
+				case <-release:
+				default:
+					close(release)
+				}
+			}()
+
+			p := New(provider.Config{Name: "oc", BaseURL: upstream.URL, Timeout: 50 * time.Millisecond, StreamTimeout: time.Minute},
+				&memoryCredStore{creds: provider.Credentials{APIKey: "oc_sk"}})
+
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			start := time.Now()
+			err := p.ChatCompletion(ctx, provider.ChatRequest{
+				Model: tc.model, Stream: true,
+				Messages: []provider.Message{{Role: "user", Content: "hi"}},
+			}, httptest.NewRecorder())
+			elapsed := time.Since(start)
+			if err == nil {
+				t.Fatal("stalled upstream reported success")
+			}
+			if !errors.Is(err, provider.ErrUpstreamStall) {
+				t.Fatalf("err = %v, want ErrUpstreamStall", err)
+			}
+			if elapsed >= 3*time.Second {
+				t.Fatalf("returned at the caller deadline (%s), not the idle window", elapsed)
+			}
+			select {
+			case <-headers:
+			case <-time.After(time.Second):
+				t.Fatal("upstream never received the request")
+			}
+		})
+	}
+}
+
+// A trickling Responses stream (bytes keep arriving, completion never does)
+// must end at the total stream budget, not run until the caller gives up.
+func TestResponsesTrickleEndsAtTotalBudget(t *testing.T) {
+	release := make(chan struct{})
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		flusher, _ := w.(http.Flusher)
+		frame := []byte("data: {\"type\":\"response.output_text.delta\",\"delta\":\"x\"}\n\n")
+		for {
+			select {
+			case <-r.Context().Done():
+				return
+			case <-release:
+				return
+			default:
+			}
+			if _, err := w.Write(frame); err != nil {
+				return
+			}
+			flusher.Flush()
+			select {
+			case <-r.Context().Done():
+				return
+			case <-release:
+				return
+			case <-time.After(10 * time.Millisecond):
+			}
+		}
+	}))
+	defer upstream.Close()
+	defer func() {
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
+	}()
+
+	p := New(provider.Config{Name: "oc", BaseURL: upstream.URL, Timeout: 5 * time.Second, StreamTimeout: 80 * time.Millisecond},
+		&memoryCredStore{creds: provider.Credentials{APIKey: "oc_sk"}})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	start := time.Now()
+	err := p.ChatCompletion(ctx, provider.ChatRequest{
+		Model: "gpt-5-codex", Stream: true,
+		Messages: []provider.Message{{Role: "user", Content: "hi"}},
+	}, httptest.NewRecorder())
+	elapsed := time.Since(start)
+	if !errors.Is(err, provider.ErrUpstreamStall) {
+		t.Fatalf("err = %v, want ErrUpstreamStall at the total budget", err)
+	}
+	if elapsed >= 5*time.Second {
+		t.Fatalf("trickle ran %s, want the 80ms budget to end it", elapsed)
+	}
+}
+
+// A buffered (non-streaming) Responses request runs upstream streaming but
+// must still end at the bounded client's total timeout while frames trickle.
+func TestResponsesBufferedRequestEndsAtClientTimeout(t *testing.T) {
+	release := make(chan struct{})
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		flusher, _ := w.(http.Flusher)
+		frame := []byte("data: {\"type\":\"response.output_text.delta\",\"delta\":\"x\"}\n\n")
+		for {
+			select {
+			case <-r.Context().Done():
+				return
+			case <-release:
+				return
+			default:
+			}
+			if _, err := w.Write(frame); err != nil {
+				return
+			}
+			flusher.Flush()
+			select {
+			case <-r.Context().Done():
+				return
+			case <-release:
+				return
+			case <-time.After(10 * time.Millisecond):
+			}
+		}
+	}))
+	defer upstream.Close()
+	defer func() {
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
+	}()
+
+	p := New(provider.Config{Name: "oc", BaseURL: upstream.URL, Timeout: 60 * time.Millisecond, StreamTimeout: time.Minute},
+		&memoryCredStore{creds: provider.Credentials{APIKey: "oc_sk"}})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	start := time.Now()
+	err := p.ChatCompletion(ctx, provider.ChatRequest{
+		Model: "gpt-5-codex", Stream: false,
+		Messages: []provider.Message{{Role: "user", Content: "hi"}},
+	}, httptest.NewRecorder())
+	elapsed := time.Since(start)
+	if err == nil {
+		t.Fatal("buffered trickle reported success")
+	}
+	if elapsed >= 2*time.Second {
+		t.Fatalf("buffered request ran %s, want the 60ms client timeout to end it", elapsed)
+	}
 }

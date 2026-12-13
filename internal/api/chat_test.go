@@ -1,7 +1,6 @@
 package api
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -318,14 +317,14 @@ func TestProviderReceivesConfiguredTimeouts(t *testing.T) {
 		},
 	}
 	v := &vault.Vault{}
-	_, _ = buildProvider(cfg.Providers[0], vault.NewMemoryStore(v), nil, cfg.Timeouts())
+	_, _, _ = buildProvider(cfg.Providers[0], vault.NewMemoryStore(v), nil, cfg.Timeouts(), nil)
 	if got.Timeout != 12*time.Second {
 		t.Fatalf("custom provider timeout = %v, want 12s", got.Timeout)
 	}
 	if got.StreamTimeout != time.Minute {
 		t.Fatalf("custom provider stream timeout = %v, want 1m", got.StreamTimeout)
 	}
-	_, _ = buildProvider(cfg.Providers[1], vault.NewMemoryStore(v), nil, cfg.Timeouts())
+	_, _, _ = buildProvider(cfg.Providers[1], vault.NewMemoryStore(v), nil, cfg.Timeouts(), nil)
 	if got.Timeout != 40*time.Second {
 		t.Fatalf("default provider timeout = %v, want 40s (from server)", got.Timeout)
 	}
@@ -1460,12 +1459,14 @@ func TestChatCacheBypass(t *testing.T) {
 }
 
 func TestChatCacheOversizedResponseIsNotStored(t *testing.T) {
+	setBufferedCap(t, 64)
 	var calls atomic.Int32
 	provider.Register("openai", func(cfg provider.Config, store provider.CredStore) provider.Provider {
 		return &responseProvider{name: cfg.Name, chat: func(ctx context.Context, req provider.ChatRequest, w http.ResponseWriter) error {
 			calls.Add(1)
-			_, err := w.Write(bytes.Repeat([]byte("x"), maxRecordedBody+1))
-			return err
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"` + strings.Repeat("x", 100) + `"}}]}`))
+			return nil
 		}}
 	})
 	cfg, v, raw := cacheTestFixture(t, "k1")
@@ -1473,11 +1474,8 @@ func TestChatCacheOversizedResponseIsNotStored(t *testing.T) {
 	body := `{"model":"openai/gpt-4o","messages":[{"role":"user","content":"hi"}]}`
 	for range 2 {
 		rr := doChat(router, raw["k1"], body, nil)
-		if rr.Code != http.StatusOK {
-			t.Fatalf("status = %d, body length %d", rr.Code, rr.Body.Len())
-		}
-		if rr.Body.Len() != maxRecordedBody+1 {
-			t.Fatalf("body length = %d, want %d", rr.Body.Len(), maxRecordedBody+1)
+		if rr.Code != http.StatusBadGateway {
+			t.Fatalf("status = %d, want 502 for an over-limit attempt; body=%s", rr.Code, rr.Body.String())
 		}
 		if got := rr.Header().Get("X-Cache"); got != "MISS" {
 			t.Fatalf("X-Cache = %q, want MISS", got)
@@ -1488,7 +1486,7 @@ func TestChatCacheOversizedResponseIsNotStored(t *testing.T) {
 	}
 }
 
-func TestChatCacheFlushDoesNotCommitPartialResponse(t *testing.T) {
+func TestChatCacheFailedAttemptDoesNotForwardPartialResponse(t *testing.T) {
 	provider.Register("openai", func(cfg provider.Config, store provider.CredStore) provider.Provider {
 		return &responseProvider{name: cfg.Name, chat: func(ctx context.Context, req provider.ChatRequest, w http.ResponseWriter) error {
 			_, _ = w.Write([]byte(`{"partial":true}`))
@@ -1500,11 +1498,11 @@ func TestChatCacheFlushDoesNotCommitPartialResponse(t *testing.T) {
 	router := cacheTestRouter(cfg, v)
 	body := `{"model":"openai/gpt-4o","messages":[{"role":"user","content":"hi"}]}`
 	rr := doChat(router, raw["k1"], body, nil)
-	if rr.Code != http.StatusOK {
-		t.Fatalf("status = %d, want implicit 200; body=%s", rr.Code, rr.Body.String())
+	if rr.Code != http.StatusBadGateway {
+		t.Fatalf("status = %d, want 502; body=%s", rr.Code, rr.Body.String())
 	}
-	if !strings.Contains(rr.Body.String(), `"partial":true`) {
-		t.Fatalf("buffered partial response missing: %s", rr.Body.String())
+	if strings.Contains(rr.Body.String(), `"partial":true`) {
+		t.Fatalf("partial response forwarded alongside the error: %s", rr.Body.String())
 	}
 }
 func TestChatCacheTenantIsolation(t *testing.T) {
@@ -1837,5 +1835,160 @@ func TestChatBareModelCarriesEffortSuffix(t *testing.T) {
 	}
 	if got.Model != "gpt-4o" || got.Effort != "high" {
 		t.Fatalf("provider got model=%q effort=%q, want gpt-4o at high", got.Model, got.Effort)
+	}
+}
+
+// A complete response that lands just after the combo budget fires is still
+// a success: no JSON error may be appended to it.
+func TestComboSuccessAfterDeadlineHasNoAppendedError(t *testing.T) {
+	provider.Register("openai", func(cfg provider.Config, store provider.CredStore) provider.Provider {
+		return &responseProvider{name: cfg.Name, chat: func(_ context.Context, _ provider.ChatRequest, w http.ResponseWriter) error {
+			time.Sleep(30 * time.Millisecond)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"ok"},"finish_reason":"stop"}]}`))
+			return nil
+		}}
+	})
+	cfg := &config.Config{
+		Providers: []config.Provider{{Name: "a", Type: "openai", Models: []string{"m1"}}},
+		Combos: []config.Combo{{
+			Name: "safe", Strategy: "priority", Timeout: "10ms",
+			Targets: []config.ComboTarget{{Provider: "a", Model: "m1"}},
+		}},
+	}
+	rr := performChat(t, cfg, nil, `{"model":"safe","messages":[]}`)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("status = %d, body = %s", rr.Code, rr.Body.String())
+	}
+	body := rr.Body.String()
+	if !strings.Contains(body, `"content":"ok"`) || strings.Contains(body, `"error"`) {
+		t.Fatalf("body = %q, want the complete response with no appended error", body)
+	}
+}
+
+// Final SSE content without a trailing newline must be delivered exactly once.
+func TestChatFinalContentWithoutTrailingNewline(t *testing.T) {
+	var calls atomic.Int32
+	provider.Register("openai", func(cfg provider.Config, store provider.CredStore) provider.Provider {
+		return &responseProvider{name: cfg.Name, chat: func(_ context.Context, _ provider.ChatRequest, w http.ResponseWriter) error {
+			calls.Add(1)
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"role\":\"assistant\"}}]}\n\n"))
+			_, _ = w.Write([]byte(`data: {"choices":[{"delta":{"content":"tail"},"finish_reason":"stop"}]}`))
+			return nil
+		}}
+	})
+	cfg := &config.Config{
+		Providers: []config.Provider{{Name: "a", Type: "openai", Models: []string{"m1", "m2"}}},
+		Combos: []config.Combo{{
+			Name: "safe", Strategy: "priority",
+			Targets: []config.ComboTarget{{Provider: "a", Model: "m1"}, {Provider: "a", Model: "m2"}},
+		}},
+	}
+	rr := performChat(t, cfg, nil, `{"model":"safe","stream":true,"messages":[]}`)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("status = %d, body = %s", rr.Code, rr.Body.String())
+	}
+	body := rr.Body.String()
+	if strings.Count(body, "tail") != 1 {
+		t.Fatalf("tail appears %d times, body = %q", strings.Count(body, "tail"), body)
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("upstream calls = %d, want 1 (no duplicate provider call)", calls.Load())
+	}
+}
+
+// A non-streaming direct dispatch that writes nothing and returns nil is an
+// upstream failure (502), not an empty 200 — with the cache disabled too.
+func TestDirectEmptySuccessIs502(t *testing.T) {
+	provider.Register("openai", func(cfg provider.Config, store provider.CredStore) provider.Provider {
+		return &responseProvider{name: cfg.Name, chat: func(_ context.Context, _ provider.ChatRequest, _ http.ResponseWriter) error {
+			return nil
+		}}
+	})
+	cfg := &config.Config{Providers: []config.Provider{{Name: "a", Type: "openai", Models: []string{"m1"}}}}
+	rr := performChat(t, cfg, nil, `{"model":"a/m1","messages":[]}`)
+	if rr.Code != http.StatusBadGateway {
+		t.Fatalf("status = %d, body = %s, want 502", rr.Code, rr.Body.String())
+	}
+}
+
+func TestDirectMalformedJSONIs502(t *testing.T) {
+	provider.Register("openai", func(cfg provider.Config, store provider.CredStore) provider.Provider {
+		return &responseProvider{name: cfg.Name, chat: func(_ context.Context, _ provider.ChatRequest, w http.ResponseWriter) error {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"choices":[`))
+			return nil
+		}}
+	})
+	cfg := &config.Config{Providers: []config.Provider{{Name: "a", Type: "openai", Models: []string{"m1"}}}}
+	rr := performChat(t, cfg, nil, `{"model":"a/m1","messages":[]}`)
+	if rr.Code != http.StatusBadGateway {
+		t.Fatalf("status = %d, body = %s, want 502", rr.Code, rr.Body.String())
+	}
+}
+
+// An empty cacheable response must be a 502 on every call and never stored:
+// the second request is a MISS again, not a HIT of an empty body.
+func TestCacheEmptySuccessIs502AndNeverStored(t *testing.T) {
+	var calls atomic.Int32
+	provider.Register("openai", func(cfg provider.Config, store provider.CredStore) provider.Provider {
+		return &responseProvider{name: cfg.Name, chat: func(_ context.Context, _ provider.ChatRequest, _ http.ResponseWriter) error {
+			calls.Add(1)
+			return nil
+		}}
+	})
+	cfg, v, raw := cacheTestFixture(t, "k1")
+	router := cacheTestRouter(cfg, v)
+	body := `{"model":"openai/gpt-4o","messages":[{"role":"user","content":"hi"}]}`
+	for i := range 2 {
+		rr := doChat(router, raw["k1"], body, nil)
+		if rr.Code != http.StatusBadGateway {
+			t.Fatalf("request %d status = %d, body = %s, want 502", i+1, rr.Code, rr.Body.String())
+		}
+		if got := rr.Header().Get("X-Cache"); got != "MISS" {
+			t.Fatalf("request %d X-Cache = %q, want MISS", i+1, got)
+		}
+	}
+	if calls.Load() != 2 {
+		t.Fatalf("upstream calls = %d, want 2 (empty success must not be cached)", calls.Load())
+	}
+}
+
+func setBufferedCap(t *testing.T, n int) {
+	t.Helper()
+	old := maxBufferedCompletionBytes
+	maxBufferedCompletionBytes = n
+	t.Cleanup(func() { maxBufferedCompletionBytes = old })
+}
+
+// An over-limit non-streaming attempt must fail cleanly before commit so the
+// next target serves a whole response (chat wire).
+func TestChatOverLimitAttemptFailsOverCleanly(t *testing.T) {
+	setBufferedCap(t, 64)
+	provider.Register("openai", func(cfg provider.Config, store provider.CredStore) provider.Provider {
+		return &responseProvider{name: cfg.Name, chat: func(_ context.Context, req provider.ChatRequest, w http.ResponseWriter) error {
+			w.Header().Set("Content-Type", "application/json")
+			if req.Model == "bad" {
+				_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"` + strings.Repeat("x", 100) + `"}}]}`))
+				return nil
+			}
+			_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"ok"}}]}`))
+			return nil
+		}}
+	})
+	cfg := &config.Config{
+		Providers: []config.Provider{{Name: "a", Type: "openai", Models: []string{"bad", "m1"}}},
+		Combos: []config.Combo{{Name: "safe", Strategy: "priority", Targets: []config.ComboTarget{
+			{Provider: "a", Model: "bad"}, {Provider: "a", Model: "m1"},
+		}}},
+	}
+	rr := performChat(t, cfg, nil, `{"model":"safe","messages":[]}`)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("status = %d, body = %s", rr.Code, rr.Body.String())
+	}
+	body := rr.Body.String()
+	if body != `{"choices":[{"message":{"content":"ok"}}]}` {
+		t.Fatalf("body = %q, want only the second target's response", body)
 	}
 }

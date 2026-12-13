@@ -14,15 +14,28 @@ import (
 // pair the endpoint rejected unrecoverably so a dead credential cannot be
 // re-POSTed on every request.
 type TokenManager struct {
-	store provider.CredStore
+	store   provider.CredStore
+	baseURL string
 
 	mu               sync.Mutex
 	deadAccessToken  string
 	deadRefreshToken string
+	// pending is a rotated credential whose persistence failed; see the codex
+	// TokenManager for the retry/discard rules.
+	pending     *provider.Credentials
+	prevAccess  string
+	prevRefresh string
 }
 
-func NewTokenManager(store provider.CredStore) *TokenManager {
-	return &TokenManager{store: store}
+func NewTokenManager(store provider.CredStore, baseURL string) *TokenManager {
+	return &TokenManager{store: store, baseURL: baseURL}
+}
+
+func (m *TokenManager) endpoint() string {
+	if m.baseURL != "" {
+		return m.baseURL
+	}
+	return BaseURL()
 }
 
 // EnsureFreshToken returns credentials usable for the next request, refreshing
@@ -55,6 +68,21 @@ func (m *TokenManager) refresh(ctx context.Context, previousAccessToken string, 
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
+	if m.pending != nil {
+		stored := m.store.Get()
+		samePair := stored.AccessToken == m.pending.AccessToken && stored.RefreshToken == m.pending.RefreshToken
+		prevPair := stored.AccessToken == m.prevAccess && stored.RefreshToken == m.prevRefresh && m.prevRefresh != ""
+		if samePair || prevPair {
+			pending := *m.pending
+			if err := m.store.Put(pending); err != nil {
+				return pending, err
+			}
+			m.pending = nil
+			return pending, nil
+		}
+		m.pending = nil
+	}
+
 	c := m.store.Get()
 	if forced {
 		if previousAccessToken != "" && c.AccessToken != previousAccessToken {
@@ -81,6 +109,7 @@ func (m *TokenManager) refresh(ctx context.Context, previousAccessToken string, 
 		}
 		return c, err
 	}
+	prevAccess, prevRefresh := c.AccessToken, c.RefreshToken
 	c.AccessToken = tok.AccessToken
 	c.ExpiresAt = tok.ExpiresAt
 	if tok.RefreshToken != "" {
@@ -88,11 +117,14 @@ func (m *TokenManager) refresh(ctx context.Context, previousAccessToken string, 
 	}
 	// Discover project if empty
 	if c.ProjectID == "" {
-		if pid, err := DiscoverProject(ctx, c.AccessToken); err == nil && pid != "" {
+		if pid, err := discoverProject(ctx, m.endpoint(), c.AccessToken); err == nil && pid != "" {
 			c.ProjectID = pid
 		}
 	}
 	if err := m.store.Put(c); err != nil {
+		rotated := c
+		m.pending = &rotated
+		m.prevAccess, m.prevRefresh = prevAccess, prevRefresh
 		return c, err
 	}
 	return c, nil

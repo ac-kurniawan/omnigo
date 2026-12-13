@@ -16,7 +16,7 @@ import (
 func TestProxyStreamKeepsOnlyTheUnterminatedTail(t *testing.T) {
 	big := strings.Repeat("x", 4<<20)
 	feed := "data: {\"choices\":[{\"delta\":{\"content\":\"" + big + "\"}}]}\n" +
-		`data: {"usage":{"prompt_tokens":3,"completion_tokens":4,"total_tokens":7}}` + "\n"
+		`data: {"usage":{"prompt_tokens":3,"completion_tokens":4,"total_tokens":7}}` + "\n" + "data: [DONE]\n\n"
 
 	var got provider.TokenUsage
 	ctx := provider.WithUsageSink(context.Background(), func(usage provider.TokenUsage) { got = usage })
@@ -41,8 +41,8 @@ func TestProxyStreamDropsAnOverlongUnterminatedLine(t *testing.T) {
 	}
 	feed := bytes.Repeat([]byte("x"), provider.MaxSSELine+1024)
 	dst := httptest.NewRecorder()
-	if err := proxyStream(context.Background(), bytes.NewReader(feed), "", dst); err != nil {
-		t.Fatalf("proxyStream: %v", err)
+	if err := proxyStream(context.Background(), bytes.NewReader(feed), "", dst); err == nil || !strings.Contains(err.Error(), "incomplete SSE response") {
+		t.Fatalf("proxyStream err = %v, want incomplete SSE response", err)
 	}
 	if dst.Body.Len() != len(feed) {
 		t.Fatalf("forwarded %d bytes, want %d", dst.Body.Len(), len(feed))
@@ -54,7 +54,7 @@ func TestProxyStreamDropsAnOverlongUnterminatedLine(t *testing.T) {
 func TestProxyStreamRecoversAfterAnOverlongLine(t *testing.T) {
 	feed := bytes.Repeat([]byte("x"), provider.MaxSSELine+1024)
 	feed = append(feed, '\n')
-	feed = append(feed, []byte(`data: {"usage":{"prompt_tokens":5,"completion_tokens":6,"total_tokens":11}}`+"\n")...)
+	feed = append(feed, []byte(`data: {"usage":{"prompt_tokens":5,"completion_tokens":6,"total_tokens":11}}`+"\n"+"data: [DONE]\n\n")...)
 
 	var got provider.TokenUsage
 	ctx := provider.WithUsageSink(context.Background(), func(usage provider.TokenUsage) { got = usage })
@@ -148,5 +148,33 @@ func TestLineScannerReleasesCapacityAfterDiscard(t *testing.T) {
 	}
 	if cap(s.pending) != 0 {
 		t.Fatalf("discarded line left a buffer of capacity %d", cap(s.pending))
+	}
+}
+
+// A stream that ends without a completion signal is truncated, not complete.
+func TestProxyStreamRejectsTruncatedStream(t *testing.T) {
+	feed := `data: {"choices":[{"delta":{"content":"partial"}}]}` + "\n\n"
+	dst := httptest.NewRecorder()
+	err := proxyStream(context.Background(), strings.NewReader(feed), "", dst)
+	if err == nil {
+		t.Fatal("truncated stream reported as success")
+	}
+	if !strings.Contains(err.Error(), "incomplete SSE response") {
+		t.Fatalf("err = %v, want incomplete SSE response", err)
+	}
+	if dst.Body.String() != feed {
+		t.Fatalf("bytes were not forwarded verbatim: %q", dst.Body.String())
+	}
+}
+
+// A completion signal on the unterminated final line still counts as complete.
+func TestProxyStreamAcceptsFinalContentLineWithoutNewline(t *testing.T) {
+	feed := `data: {"choices":[{"delta":{"content":"done"},"finish_reason":"stop"}]}`
+	dst := httptest.NewRecorder()
+	if err := proxyStream(context.Background(), strings.NewReader(feed), "", dst); err != nil {
+		t.Fatalf("proxyStream: %v", err)
+	}
+	if dst.Body.String() != feed {
+		t.Fatalf("forwarded = %q, want verbatim", dst.Body.String())
 	}
 }

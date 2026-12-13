@@ -598,8 +598,9 @@ func anthropicStopReason(reason string) string {
 // anthropicAttempt is what a provider writes into. It buffers a non-streaming
 // body until the attempt is proven good, and re-frames a stream as it arrives.
 type anthropicAttempt struct {
-	tx   *anthropicTx
-	body bytes.Buffer
+	tx       *anthropicTx
+	body     bytes.Buffer
+	tooLarge bool
 }
 
 func (a *anthropicAttempt) Header() http.Header { return a.tx.Header() }
@@ -611,34 +612,56 @@ func (a *anthropicAttempt) Write(data []byte) (int, error) {
 		a.tx.parse(data)
 		return len(data), nil
 	}
+	if a.tooLarge {
+		return 0, errBufferedCompletionTooLarge
+	}
+	if a.body.Len()+len(data) > maxBufferedCompletionBytes {
+		a.body.Reset()
+		a.tooLarge = true
+		return 0, errBufferedCompletionTooLarge
+	}
 	return a.body.Write(data)
 }
 
 func (a *anthropicAttempt) Flush() {}
 
-// finish keeps the combo loop's failover rules: a streaming attempt commits
-// with its first event, a collected one once it holds a reply.
+// finishPending processes the unterminated final line once, so content (and
+// its finish_reason) that arrived without a trailing newline still counts.
+func (t *anthropicTx) finishPending() {
+	if len(t.pending) == 0 {
+		return
+	}
+	line := bytes.TrimRight(t.pending, "\r")
+	t.pending = nil
+	t.line(line)
+}
+
 func (a *anthropicAttempt) finish(err error) error {
 	if a.tx.stream {
+		a.tx.finishPending()
 		if err != nil {
 			if a.tx.committed {
 				return errors.Join(errResponseCommitted, err)
 			}
 			return err
 		}
-		if !a.tx.upstreamDone {
-			// Once events are on the wire no other target can take over: a
-			// plain error would be retried by the combo loop into a message
-			// that already started. Committed truncation is terminal.
-			if a.tx.committed {
-				return errors.Join(errResponseCommitted, errors.New("upstream returned no reply"))
-			}
+		// An empty finish (role + finish_reason, no text or tool call) is not
+		// a reply: fail over instead of returning a blank 200.
+		if !a.tx.committed {
 			return errors.New("upstream returned no reply")
+		}
+		if !a.tx.upstreamDone {
+			// Once events are on the wire no other target can take over.
+			// Committed truncation is terminal.
+			return errors.Join(errResponseCommitted, errors.New("upstream returned no reply"))
 		}
 		return nil
 	}
 	if err != nil {
 		return err
+	}
+	if a.tooLarge {
+		return errBufferedCompletionTooLarge
 	}
 	if a.body.Len() == 0 {
 		return errors.New("upstream returned an empty response")

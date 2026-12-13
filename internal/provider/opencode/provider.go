@@ -157,6 +157,11 @@ func (p *Provider) setCommonHeaders(httpReq *http.Request, sessionID string) {
 }
 
 func (p *Provider) chatCompletions(ctx context.Context, req provider.ChatRequest, token string, creds provider.Credentials, w http.ResponseWriter) error {
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	guard := provider.NewIdleGuard(p.idle, provider.StreamBudget(p.streamTimeout, req.Stream), func() { cancel(provider.ErrUpstreamStall) })
+	defer guard.Stop()
+
 	sessionID := stableSessionID(ctx, req)
 	body, err := req.Body()
 	if err != nil {
@@ -177,13 +182,9 @@ func (p *Provider) chatCompletions(ctx context.Context, req provider.ChatRequest
 	httpReq.Header.Set("Authorization", "Bearer "+token)
 	p.setCommonHeaders(httpReq, sessionID)
 
-	client := p.client
-	if req.Stream {
-		client = p.stream
-	}
-	resp, err := client.Do(httpReq)
+	resp, err := provider.ClientFor(p.stream, p.client, req.Stream).Do(httpReq)
 	if err != nil {
-		return err
+		return guard.Err(err)
 	}
 	defer resp.Body.Close()
 
@@ -194,10 +195,11 @@ func (p *Provider) chatCompletions(ctx context.Context, req provider.ChatRequest
 	copyHeaders(w.Header(), resp.Header)
 	w.WriteHeader(resp.StatusCode)
 
+	guarded := guard.Wrap(resp.Body)
 	if req.Stream {
-		return proxyStream(ctx, resp.Body, creds.Identity(), w)
+		return guard.Err(proxyStream(ctx, guarded, creds.Identity(), w))
 	}
-	return copyJSONBodyWithUsage(ctx, resp.Body, creds.Identity(), w)
+	return guard.Err(copyJSONBodyWithUsage(ctx, guarded, creds.Identity(), w))
 }
 
 // applyChatEffort rewrites a chat body so it carries the target's level in
@@ -218,6 +220,11 @@ func applyChatEffort(body []byte, level string) ([]byte, error) {
 }
 
 func (p *Provider) chatMessages(ctx context.Context, req provider.ChatRequest, token string, creds provider.Credentials, w http.ResponseWriter) error {
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	guard := provider.NewIdleGuard(p.idle, provider.StreamBudget(p.streamTimeout, req.Stream), func() { cancel(provider.ErrUpstreamStall) })
+	defer guard.Stop()
+
 	sessionID := stableSessionID(ctx, req)
 	msgBody, err := toAnthropicMessagesBody(req)
 	if err != nil {
@@ -234,13 +241,9 @@ func (p *Provider) chatMessages(ctx context.Context, req provider.ChatRequest, t
 	httpReq.Header.Set("anthropic-version", anthropicVersion)
 	p.setCommonHeaders(httpReq, sessionID)
 
-	client := p.client
-	if req.Stream {
-		client = p.stream
-	}
-	resp, err := client.Do(httpReq)
+	resp, err := provider.ClientFor(p.stream, p.client, req.Stream).Do(httpReq)
 	if err != nil {
-		return err
+		return guard.Err(err)
 	}
 	defer resp.Body.Close()
 
@@ -248,19 +251,27 @@ func (p *Provider) chatMessages(ctx context.Context, req provider.ChatRequest, t
 		return provider.NewHTTPStatusError(resp.StatusCode, fmt.Sprintf("opencode: upstream status %d", resp.StatusCode))
 	}
 
+	guarded := guard.Wrap(resp.Body)
 	if req.Stream {
 		w.Header().Set("Content-Type", "text/event-stream")
 		w.Header().Set("Cache-Control", "no-cache")
 		w.WriteHeader(http.StatusOK)
-		return streamAnthropicToChat(ctx, resp.Body, req.Model, creds.Identity(), w)
+		return guard.Err(streamAnthropicToChat(ctx, guarded, req.Model, creds.Identity(), w))
 	}
 
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
-	return completeAnthropicToChat(ctx, resp.Body, req.Model, creds.Identity(), w)
+	return guard.Err(completeAnthropicToChat(ctx, guarded, req.Model, creds.Identity(), w))
 }
 
 func (p *Provider) chatResponses(ctx context.Context, req provider.ChatRequest, token string, creds provider.Credentials, w http.ResponseWriter) error {
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	// Responses always streams upstream, but a buffered client request is
+	// bounded by its client deadline, so the budget follows the client.
+	guard := provider.NewIdleGuard(p.idle, provider.StreamBudget(p.streamTimeout, req.Stream), func() { cancel(provider.ErrUpstreamStall) })
+	defer guard.Stop()
+
 	sessionID := stableSessionID(ctx, req)
 	responsesPayload, err := codex.ToResponsesRequest(req)
 	if err != nil {
@@ -292,9 +303,9 @@ func (p *Provider) chatResponses(ctx context.Context, req provider.ChatRequest, 
 	httpReq.Header.Set("Authorization", "Bearer "+token)
 	p.setCommonHeaders(httpReq, sessionID)
 
-	resp, err := p.stream.Do(httpReq)
+	resp, err := provider.ClientFor(p.stream, p.client, req.Stream).Do(httpReq)
 	if err != nil {
-		return err
+		return guard.Err(err)
 	}
 	defer resp.Body.Close()
 
@@ -302,10 +313,11 @@ func (p *Provider) chatResponses(ctx context.Context, req provider.ChatRequest, 
 		return provider.NewHTTPStatusError(resp.StatusCode, fmt.Sprintf("opencode: upstream status %d", resp.StatusCode))
 	}
 
+	guarded := guard.Wrap(resp.Body)
 	if req.Stream {
-		return streamResponsesToChat(ctx, resp.Body, req.Model, creds, w)
+		return guard.Err(streamResponsesToChat(ctx, guarded, req.Model, creds, w))
 	}
-	return completeResponsesToChat(ctx, resp.Body, req.Model, creds, w)
+	return guard.Err(completeResponsesToChat(ctx, guarded, req.Model, creds, w))
 }
 
 // allowedResponseHeaders lists the upstream headers worth forwarding to a
@@ -355,6 +367,19 @@ func proxyStream(ctx context.Context, r io.Reader, account string, w http.Respon
 	flusher, _ := w.(http.Flusher)
 	buf := make([]byte, 32*1024)
 	scanner := &lineScanner{}
+	complete := false
+	observe := func(line []byte) {
+		if provider.CompletionSignal(line) {
+			complete = true
+		}
+		if !bytes.HasPrefix(line, []byte("data:")) {
+			return
+		}
+		if usage, found := provider.ChatUsageFromSSELine(line); found {
+			usage.Account = account
+			provider.ReportUsage(ctx, usage)
+		}
+	}
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -367,23 +392,33 @@ func proxyStream(ctx context.Context, r io.Reader, account string, w http.Respon
 			if flusher != nil {
 				flusher.Flush()
 			}
-			scanner.add(buf[:n], func(line []byte) {
-				if !bytes.HasPrefix(line, []byte("data:")) {
-					return
-				}
-				if usage, found := provider.ChatUsageFromSSELine(line); found {
-					usage.Account = account
-					provider.ReportUsage(ctx, usage)
-				}
-			})
+			scanner.add(buf[:n], observe)
 		}
 		if err != nil {
 			if errors.Is(err, io.EOF) {
+				if !complete && !scanner.pendingComplete(observe) {
+					return errors.New("opencode: incomplete SSE response")
+				}
 				return nil
 			}
 			return err
 		}
 	}
+}
+
+// pendingComplete evaluates the unterminated final line once: a stream may end
+// with content but no trailing newline, and that line can still carry the
+// completion signal.
+func (s *lineScanner) pendingComplete(observe func(line []byte)) bool {
+	if s.discarding || s.start >= len(s.pending) {
+		return false
+	}
+	line := s.pending[s.start:]
+	complete := provider.CompletionSignal(line)
+	// Usage on the trailing line still counts, and a completion signal is not
+	// a usage object, so observing it is harmless either way.
+	observe(line)
+	return complete
 }
 
 // lineScanner splits a byte stream into lines while holding at most one

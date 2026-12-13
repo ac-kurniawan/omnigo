@@ -46,11 +46,11 @@ func TestCommandCodeQuotaReachesCache(t *testing.T) {
 			Quota:   config.ProviderQuota{MonthlyCredits: 10, FiveHourCap: 3, WeeklyCap: 6},
 		}},
 	}
-	p, err := buildProvider(cfg.Providers[0], store, reg.transport, config.Timeouts{})
+	p, unwrapped, err := buildProvider(cfg.Providers[0], store, reg.transport, config.Timeouts{}, nil)
 	if err != nil {
 		t.Fatalf("buildProvider: %v", err)
 	}
-	reg.providers["cmc"] = registryEntry{typ: "commandcode", p: p}
+	reg.providers["cmc"] = registryEntry{typ: "commandcode", p: p, quota: unwrapped}
 	reg.cfg = cfg
 
 	targets := reg.quotaTargets(func() *config.Config { return cfg })()

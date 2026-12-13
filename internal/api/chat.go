@@ -103,28 +103,36 @@ func handleChat(getCfg func() *config.Config, registry *providerRegistry, tracke
 			return
 		}
 
-		w.Header().Set("X-Cache", "MISS")
 		metrics.RecordCacheMiss(r.Context(), display)
-		SetTelemetryHeaders(w, tc, provName, display, startTime)
-		recorded := &bodyRecorder{ResponseWriter: w}
+		attempt := newBufferedResponseWriter(w, false, false)
+		attempt.Header().Set("X-Cache", "MISS")
+		if tp := w.Header().Get("traceparent"); tp != "" {
+			attempt.Header().Set("traceparent", tp)
+		}
+		SetTelemetryHeaders(attempt, tc, provName, display, startTime)
 		start := time.Now()
-		cap, providerCtx, providerWriter := trackAttempt(r.Context(), metrics, provName, display, "", recorded, captureGen)
+		cap, providerCtx, providerWriter := trackAttempt(r.Context(), metrics, provName, display, "", attempt, captureGen)
 		providerErr := p.ChatCompletion(providerCtx, req, providerWriter)
-		result := classifyProviderError(providerErr, recorded.committed, r.Context().Err() != nil)
+		// Snapshot before finish: a successful finish commits (copies the
+		// headers, resets the buffer), so caching afterwards would store
+		// empty bytes and lose X-Cache.
+		body := append([]byte(nil), attempt.body.Bytes()...)
+		status := attempt.status
+		err = finishAttempt(attempt, providerErr)
+		clientGone := r.Context().Err() != nil
+		result := classifyProviderError(err, attempt.Committed(), clientGone)
 		metrics.RecordProviderRequest(r.Context(), provName, display, result)
 		metrics.RecordGeneration(r.Context(), generationFrom(start, time.Now(), "chat", provName, display, "", cap, result, req, captureGen))
-		if providerErr != nil && !recorded.committed {
-			if recorded.body.Len() == 0 && !recorded.wrote {
-				writeProviderError(w, providerErr)
-				return
+		if err != nil {
+			if !attempt.Committed() {
+				mergeHeader(w.Header(), attempt.Header())
+				writeProviderError(w, err)
 			}
-			copyRecorded(w, recorded)
 			return
 		}
-		if providerErr == nil && !recorded.committed && recorded.statusCode() == http.StatusOK && recorded.body.Len() > 0 && r.Context().Err() == nil {
-			_ = responseCache.Set(context.WithoutCancel(r.Context()), key, recorded.body.Bytes(), cfg.Cache.ParsedTTL())
+		if status == http.StatusOK && len(body) > 0 && r.Context().Err() == nil {
+			_ = responseCache.Set(context.WithoutCancel(r.Context()), key, body, cfg.Cache.ParsedTTL())
 		}
-		copyRecorded(w, recorded)
 	}
 }
 
@@ -143,31 +151,49 @@ func serveDirect(w http.ResponseWriter, r *http.Request, cfg *config.Config, reg
 // the provider sends; display is the id the caller asked for (base plus effort)
 // and is what telemetry, metrics, and generation records name.
 func serveResolved(w http.ResponseWriter, r *http.Request, p provider.Provider, provName, display string, req provider.ChatRequest, metrics Metrics, startTime time.Time, tc *TraceContext, capture bool) {
-	SetTelemetryHeaders(w, tc, provName, display, startTime)
-	// Providers stream straight to the client on this path, so a late failure
-	// must not be answered with a fresh JSON error envelope: the SSE body is
-	// already on the wire and the object would be parsed as a bad frame.
-	tracked := &commitTracker{ResponseWriter: w}
+	if req.Stream {
+		SetTelemetryHeaders(w, tc, provName, display, startTime)
+		// Providers stream straight to the client on this path, so a late failure
+		// must not be answered with a fresh JSON error envelope: the SSE body is
+		// already on the wire and the object would be parsed as a bad frame.
+		tracked := &commitTracker{ResponseWriter: w}
+		start := time.Now()
+		cap, providerCtx, providerWriter := trackAttempt(r.Context(), metrics, provName, display, "", tracked, capture)
+		providerErr := p.ChatCompletion(providerCtx, req, providerWriter)
+		result := classifyProviderError(providerErr, tracked.committed, r.Context().Err() != nil)
+		metrics.RecordProviderRequest(r.Context(), provName, display, result)
+		metrics.RecordGeneration(r.Context(), generationFrom(start, time.Now(), "chat", provName, display, "", cap, result, req, capture))
+		if providerErr != nil && !tracked.committed {
+			writeProviderError(w, providerErr)
+		} else if providerErr != nil && r.Context().Err() == nil {
+			writeStreamError(w, sanitizeFailure(providerErr))
+		}
+		return
+	}
+	// Non-streaming: buffer through the attempt writer so the same empty /
+	// malformed / oversized checks as the combo path apply, cache disabled
+	// or not. A committed reply is left alone; anything else is a clean 502.
+	attempt := newBufferedResponseWriter(w, false, false)
+	SetTelemetryHeaders(attempt, tc, provName, display, startTime)
+	if tp := w.Header().Get("traceparent"); tp != "" {
+		attempt.Header().Set("traceparent", tp)
+	}
 	start := time.Now()
-	cap, providerCtx, providerWriter := trackAttempt(r.Context(), metrics, provName, display, "", tracked, capture)
+	cap, providerCtx, providerWriter := trackAttempt(r.Context(), metrics, provName, display, "", attempt, capture)
 	providerErr := p.ChatCompletion(providerCtx, req, providerWriter)
-	result := classifyProviderError(providerErr, tracked.committed, r.Context().Err() != nil)
+	err := finishAttempt(attempt, providerErr)
+	result := classifyProviderError(err, attempt.Committed(), r.Context().Err() != nil)
 	metrics.RecordProviderRequest(r.Context(), provName, display, result)
 	metrics.RecordGeneration(r.Context(), generationFrom(start, time.Now(), "chat", provName, display, "", cap, result, req, capture))
-	if providerErr != nil && !tracked.committed {
-		writeProviderError(w, providerErr)
-	} else if providerErr != nil && req.Stream && r.Context().Err() == nil {
-		writeStreamError(w, sanitizeFailure(providerErr))
+	if err != nil && !attempt.Committed() {
+		writeProviderError(w, err)
 	}
 }
 
-func copyRecorded(w http.ResponseWriter, recorded *bodyRecorder) {
-	if recorded.body.Len() == 0 && !recorded.wrote {
-		return
-	}
-	w.WriteHeader(recorded.statusCode())
-	if recorded.body.Len() > 0 {
-		_, _ = w.Write(recorded.body.Bytes())
+// mergeHeader copies headers without clearing the destination first.
+func mergeHeader(dst, src http.Header) {
+	for key, values := range src {
+		dst[key] = append([]string(nil), values...)
 	}
 }
 

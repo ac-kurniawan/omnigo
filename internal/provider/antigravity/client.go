@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"net/http"
 	"sort"
+	"strings"
+	"sync"
 	"time"
 
 	"github.com/ac-kurniawan/omnigo/internal/provider"
@@ -17,12 +19,36 @@ import (
 // client with the configured provider timeout.
 var unaryClient = &http.Client{Timeout: 15 * time.Second}
 
-// UnaryClient is the bounded client used by token, identity, and quota calls.
-func UnaryClient() *http.Client { return unaryClient }
+var httpMu sync.RWMutex
+
+// doUnary runs one bounded call under the read lock for the whole request, so
+// a transport swap never races an in-flight call.
+func doUnary(req *http.Request) (*http.Response, error) {
+	httpMu.RLock()
+	defer httpMu.RUnlock()
+	return unaryClient.Do(req)
+}
+
+// UnaryTimeout reports the bounded client's deadline.
+func UnaryTimeout() time.Duration {
+	httpMu.RLock()
+	defer httpMu.RUnlock()
+	return unaryClient.Timeout
+}
+
+// UnaryTransport reports the transport the bounded client currently uses.
+func UnaryTransport() http.RoundTripper {
+	httpMu.RLock()
+	defer httpMu.RUnlock()
+	return unaryClient.Transport
+}
 
 // SetHTTPTransport swaps the bounded client onto the shared transport without
 // touching its 15s timeout. A nil transport restores the default transport.
+// Tests only; production construction never calls it.
 func SetHTTPTransport(t http.RoundTripper) {
+	httpMu.Lock()
+	defer httpMu.Unlock()
 	unaryClient.Transport = t
 }
 
@@ -32,15 +58,27 @@ func SetHTTPTransport(t http.RoundTripper) {
 // daily-cloudcode-pa.googleapis.com serves the same API and completes.
 const defaultBaseURL = "https://daily-cloudcode-pa.googleapis.com"
 
-// baseURL is a var so tests can override it with an httptest server.
+// baseURL is the package default endpoint. Providers capture their own copy
+// at construction; this var only seeds new providers and dashboard login, so
+// tests can override it with an httptest server.
 var baseURL = defaultBaseURL
 
-// BaseURL reports the host unary calls target, so tests can point them at an
-// httptest server and restore it afterwards.
-func BaseURL() string { return baseURL }
+var baseMu sync.RWMutex
 
-// SetBaseURL redirects unary calls for the duration of a test.
-func SetBaseURL(u string) { baseURL = u }
+// BaseURL reports the default host unary calls target.
+func BaseURL() string {
+	baseMu.RLock()
+	defer baseMu.RUnlock()
+	return baseURL
+}
+
+// SetBaseURL redirects the default host for the duration of a test. It does
+// not mutate existing providers.
+func SetBaseURL(u string) {
+	baseMu.Lock()
+	defer baseMu.Unlock()
+	baseURL = u
+}
 
 const (
 	antigravityUserAgent = "antigravity/ide/0.0.0 darwin/arm64 google-api-nodejs-client/10.3.0"
@@ -62,11 +100,15 @@ var DefaultAntigravityModels = []string{
 }
 
 func post(ctx context.Context, path, accessToken string, body any) (*http.Response, error) {
+	return postAt(ctx, BaseURL(), path, accessToken, body)
+}
+
+func postAt(ctx context.Context, base, path, accessToken string, body any) (*http.Response, error) {
 	b, err := json.Marshal(body)
 	if err != nil {
 		return nil, err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+path, bytes.NewReader(b))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(base, "/")+path, bytes.NewReader(b))
 	if err != nil {
 		return nil, err
 	}
@@ -76,7 +118,7 @@ func post(ctx context.Context, path, accessToken string, body any) (*http.Respon
 	if accessToken != "" {
 		req.Header.Set("Authorization", "Bearer "+accessToken)
 	}
-	return unaryClient.Do(req)
+	return doUnary(req)
 }
 
 func extractProjectID(bodyBytes []byte) string {
@@ -100,8 +142,23 @@ func extractProjectID(bodyBytes []byte) string {
 }
 
 func DiscoverProject(ctx context.Context, accessToken string) (string, error) {
+	return discoverProject(ctx, BaseURL(), accessToken)
+}
+
+// DiscoverProjectAt discovers a project against an explicit endpoint (a
+// provider's configured BaseURL), so dashboard login and inference agree on
+// the host. An empty baseURL falls back to the package default.
+func DiscoverProjectAt(ctx context.Context, baseURL, accessToken string) (string, error) {
+	base := strings.TrimRight(baseURL, "/")
+	if base == "" {
+		return DiscoverProject(ctx, accessToken)
+	}
+	return discoverProject(ctx, normalizeBaseURL(base), accessToken)
+}
+
+func discoverProject(ctx context.Context, base, accessToken string) (string, error) {
 	meta := map[string]any{"ideType": 9, "platform": 3, "pluginType": 2}
-	resp, err := post(ctx, "/v1internal:loadCodeAssist", accessToken, map[string]any{
+	resp, err := postAt(ctx, base, "/v1internal:loadCodeAssist", accessToken, map[string]any{
 		"metadata": meta,
 	})
 	if err != nil {
@@ -121,13 +178,13 @@ func DiscoverProject(ctx context.Context, accessToken string) (string, error) {
 	}
 
 	// If project is not yet provisioned, attempt onboardUser and re-query loadCodeAssist
-	onboardResp, err := post(ctx, "/v1internal:onboardUser", accessToken, map[string]any{
+	onboardResp, err := postAt(ctx, base, "/v1internal:onboardUser", accessToken, map[string]any{
 		"tier_id":  "legacy-tier",
 		"metadata": meta,
 	})
 	if err == nil {
 		onboardResp.Body.Close()
-		retryResp, err := post(ctx, "/v1internal:loadCodeAssist", accessToken, map[string]any{
+		retryResp, err := postAt(ctx, base, "/v1internal:loadCodeAssist", accessToken, map[string]any{
 			"metadata": meta,
 		})
 		if err == nil {
@@ -187,12 +244,12 @@ func parseModelsResponse(bodyBytes []byte) []string {
 	return nil
 }
 
-func fetchModels(ctx context.Context, accessToken, projectID string) ([]string, error) {
+func (p *Provider) fetchModels(ctx context.Context, accessToken, projectID string) ([]string, error) {
 	reqBody := map[string]any{}
 	if projectID != "" {
 		reqBody["project"] = projectID
 	}
-	resp, err := post(ctx, "/v1internal:fetchAvailableModels", accessToken, reqBody)
+	resp, err := postAt(ctx, p.baseURL, "/v1internal:fetchAvailableModels", accessToken, reqBody)
 	if err != nil {
 		return DefaultAntigravityModels, nil
 	}

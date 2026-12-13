@@ -7,6 +7,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/ac-kurniawan/omnigo/internal/config"
 	"github.com/ac-kurniawan/omnigo/internal/effort"
 )
 
@@ -19,19 +20,20 @@ type drainEntry struct {
 // It keeps state in RAM for lock-free-like fast reads and flushes to a JSON file
 // on mutations if a path is configured.
 type Tracker struct {
-	mu        sync.RWMutex
-	path      string
-	drains    map[string]drainEntry // key: "provider/model" -> entry
-	save      chan struct{}
-	flush     chan chan struct{}
-	writeFile func(string, []byte, os.FileMode) error
+	mu         sync.RWMutex
+	path       string
+	drains     map[string]drainEntry // key: "provider/model" -> entry
+	save       chan struct{}
+	flush      chan chan struct{}
+	writeFile  func(string, []byte, os.FileMode) error
+	persistErr error
 }
 
 func NewTracker(path string) *Tracker {
 	t := &Tracker{
 		path:      path,
 		drains:    make(map[string]drainEntry),
-		writeFile: os.WriteFile,
+		writeFile: config.WriteFileAtomic,
 	}
 	if path != "" {
 		t.load()
@@ -168,13 +170,16 @@ func (t *Tracker) schedulePersist() {
 	}
 }
 
-func (t *Tracker) Flush() {
+func (t *Tracker) Flush() error {
 	if t.flush == nil {
-		return
+		return nil
 	}
 	done := make(chan struct{})
 	t.flush <- done
 	<-done
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	return t.persistErr
 }
 
 func (t *Tracker) persistLoop() {
@@ -206,14 +211,14 @@ func (t *Tracker) persist() {
 
 	b, err := json.MarshalIndent(active, "", "  ")
 	if err != nil {
+		t.mu.Lock()
+		t.persistErr = err
+		t.mu.Unlock()
 		return
 	}
-	if err := t.writeFile(t.path, b, 0o600); err != nil {
-		return
-	}
-	// WriteFile applies the mode only when it creates the file, so a file left
-	// behind by an older build keeps its looser permissions. Tighten it here,
-	// after the write: a chmod before the write would target a path that may
-	// not exist yet.
-	_ = os.Chmod(t.path, 0o600)
+	err = t.writeFile(t.path, b, 0o600)
+
+	t.mu.Lock()
+	t.persistErr = err
+	t.mu.Unlock()
 }

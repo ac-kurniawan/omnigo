@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -26,12 +27,36 @@ var tokenURL = "https://auth.openai.com/oauth/token"
 
 var httpClient = &http.Client{Timeout: 15 * time.Second}
 
-// UnaryClient is the bounded client used by token exchange and refresh.
-func UnaryClient() *http.Client { return httpClient }
+var httpMu sync.RWMutex
+
+// doUnary runs one bounded call. The read lock is held for the whole request
+// so a transport swap can never race an in-flight call's client read.
+func doUnary(req *http.Request) (*http.Response, error) {
+	httpMu.RLock()
+	defer httpMu.RUnlock()
+	return httpClient.Do(req)
+}
+
+// UnaryTimeout reports the bounded client's deadline.
+func UnaryTimeout() time.Duration {
+	httpMu.RLock()
+	defer httpMu.RUnlock()
+	return httpClient.Timeout
+}
+
+// UnaryTransport reports the transport the bounded client currently uses.
+func UnaryTransport() http.RoundTripper {
+	httpMu.RLock()
+	defer httpMu.RUnlock()
+	return httpClient.Transport
+}
 
 // SetHTTPTransport swaps the bounded client onto the shared transport without
 // touching its 15s timeout. A nil transport restores the default transport.
+// Tests only; production construction never calls it.
 func SetHTTPTransport(t http.RoundTripper) {
+	httpMu.Lock()
+	defer httpMu.Unlock()
 	httpClient.Transport = t
 }
 
@@ -172,7 +197,7 @@ func exchangeForm(ctx context.Context, form url.Values) (*Token, error) {
 }
 
 func exchange(req *http.Request) (*Token, error) {
-	resp, err := httpClient.Do(req)
+	resp, err := doUnary(req)
 	if err != nil {
 		return nil, fmt.Errorf("token endpoint request failed")
 	}

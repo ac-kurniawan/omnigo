@@ -2,6 +2,7 @@ package combo
 
 import (
 	"bytes"
+	"errors"
 	"log"
 	"os"
 	"path/filepath"
@@ -97,7 +98,9 @@ func TestTrackerPersistence(t *testing.T) {
 
 	tr1.MarkDrained(t1, 10*time.Second, "quota exceeded")
 	tr1.MarkDrained(t2, 20*time.Second, "timeout after 30s")
-	tr1.Flush()
+	if err := tr1.Flush(); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
 
 	// Verify file was written
 	info, err := os.Stat(path)
@@ -125,7 +128,9 @@ func TestTrackerPersistence(t *testing.T) {
 
 	// Clearing in tr2 removes it and updates file
 	tr2.Clear(t1)
-	tr2.Flush()
+	if err := tr2.Flush(); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
 	tr3 := NewTracker(path)
 	if tr3.IsDrained(t1) {
 		t.Fatalf("expected t1 to remain cleared after reload")
@@ -182,7 +187,9 @@ func TestTrackerKeysEffortTargetsByDisplayID(t *testing.T) {
 	tr := NewTracker(path)
 	high := Target{Provider: "oai", Model: "o3-mini", Effort: "high"}
 	tr.MarkDrained(high, time.Minute, "429")
-	tr.Flush()
+	if err := tr.Flush(); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
 
 	raw, err := os.ReadFile(path)
 	if err != nil {
@@ -199,5 +206,22 @@ func TestTrackerKeysEffortTargetsByDisplayID(t *testing.T) {
 	}
 	if tr.IsDrained(Target{Provider: "oai", Model: "o3-mini"}) {
 		t.Fatal("default-effort target inherited the high effort drain")
+	}
+}
+
+func TestTrackerFlushReturnsPersistError(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "drains.json")
+	tr := NewTracker(path)
+	tr.writeFile = func(string, []byte, os.FileMode) error {
+		return errors.New("disk full")
+	}
+	tr.MarkDrained(Target{Provider: "p", Model: "m"}, time.Minute, "test")
+	if err := tr.Flush(); err == nil {
+		t.Fatal("Flush should report the persist failure")
+	}
+	// A later successful persist clears the error.
+	tr.writeFile = func(string, []byte, os.FileMode) error { return nil }
+	if err := tr.Flush(); err != nil {
+		t.Fatalf("Flush after recovery: %v", err)
 	}
 }

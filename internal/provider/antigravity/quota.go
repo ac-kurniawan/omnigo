@@ -139,7 +139,7 @@ func (p *Provider) FetchQuota(ctx context.Context, account provider.Credentials)
 		body["project"] = c.ProjectID
 	}
 
-	raw, err := postQuota(ctx, quotaPathSuffix, c.AccessToken, body)
+	raw, err := p.postQuota(ctx, quotaPathSuffix, c.AccessToken, body)
 	if err != nil {
 		snap.Status = quota.StatusUnavailable
 		snap.Reason = "upstream request failed"
@@ -210,7 +210,7 @@ func (p *Provider) FetchQuota(ctx context.Context, account provider.Credentials)
 	// The per-model read is additive detail: a failure here leaves the summary
 	// groups intact rather than discarding a good read.
 	if !hasGroupNamed(snap.Groups, geminiGroupName) {
-		if raw, err := postQuota(ctx, quotaModelPathSuffix, c.AccessToken, body); err == nil {
+		if raw, err := p.postQuota(ctx, quotaModelPathSuffix, c.AccessToken, body); err == nil {
 			var models quotaModelResponse
 			if json.Unmarshal(raw, &models) == nil {
 				if model, bad := models.geminiMalformed(); bad {
@@ -246,8 +246,8 @@ type quotaStatusError struct{ code int }
 func (e quotaStatusError) Error() string { return fmt.Sprintf("upstream status %d", e.code) }
 
 // postQuota performs one quota call and returns the 200 body.
-func postQuota(ctx context.Context, path, accessToken string, body map[string]any) ([]byte, error) {
-	resp, err := post(ctx, path, accessToken, body)
+func (p *Provider) postQuota(ctx context.Context, path, accessToken string, body map[string]any) ([]byte, error) {
+	resp, err := postAt(ctx, p.baseURL, path, accessToken, body)
 	if err != nil {
 		return nil, err
 	}
