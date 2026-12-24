@@ -526,13 +526,17 @@ func TestUsageReportingAndErrorSanitization(t *testing.T) {
 	})
 }
 
-// Silence past the provider idle window must surface as ErrUpstreamStall well
-// before the caller's own deadline, for every opencode protocol.
+// Silence past the provider idle window, once bytes flow, must surface as
+// ErrUpstreamStall well before the caller's own deadline, for every opencode
+// protocol. (Silence before the first byte is prefill, bounded by the total
+// stream budget instead — see TestResponsesTrickleEndsAtTotalBudget.)
 func TestStalledUpstreamEndsEachProtocol(t *testing.T) {
-	for _, tc := range []struct{ name, model string }{
-		{"chat", "gpt-5"},
-		{"messages", "claude-haiku-5-5"},
-		{"responses", "gpt-5-codex"},
+	// glm-5 classifies to the chat-completions passthrough, gpt-5 to the
+	// responses translator, claude-* to messages: one subtest per protocol.
+	for _, tc := range []struct{ name, model, frame string }{
+		{"chat", "glm-5", `data: {"choices":[{"delta":{"content":"x"}}]}` + "\n\n"},
+		{"responses", "gpt-5", `data: {"type":"response.created","response":{"status":"in_progress"}}` + "\n\n"},
+		{"messages", "claude-haiku-5-5", "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"model\":\"x\",\"usage\":{\"input_tokens\":5}}}\n\n"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			headers := make(chan struct{})
@@ -540,6 +544,9 @@ func TestStalledUpstreamEndsEachProtocol(t *testing.T) {
 			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Type", "text/event-stream")
 				w.WriteHeader(http.StatusOK)
+				// One valid frame arms the idle bound; the silence after it
+				// is the stall under test.
+				_, _ = w.Write([]byte(tc.frame))
 				w.(http.Flusher).Flush()
 				close(headers)
 				<-release

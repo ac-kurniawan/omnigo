@@ -63,7 +63,8 @@ func newProviderRegistry(store *vault.Store) *providerRegistry {
 // newSharedTransport builds the connection pool shared by every provider.
 // ResponseHeaderTimeout stays unset: a fixed cap here would undercut a provider
 // configured with a longer timeout, and time to first byte is already bounded
-// per request by the buffered client's timeout and by the stream idle guard.
+// per request by the buffered client's timeout and, for streams, by the idle
+// guard's total budget (the idle bound itself arms at the first byte).
 func newSharedTransport() *http.Transport {
 	t := http.DefaultTransport.(*http.Transport).Clone()
 	t.MaxIdleConns = 100

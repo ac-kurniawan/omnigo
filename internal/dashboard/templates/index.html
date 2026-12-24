@@ -2264,10 +2264,12 @@
                 <div>
                   <label class="label pb-1.5 pt-0 text-xs font-semibold text-base-content/70" for="provider-timeout-{{.Name}}">Request timeout</label>
                   <input type="text" name="timeout" id="provider-timeout-{{.Name}}" value="{{.Timeout}}" placeholder="e.g. 60s, blank = server default" class="input input-bordered input-sm w-full font-mono text-xs px-3 py-2 h-auto min-h-[2.25rem] rounded-lg">
+                  <span class="block text-[11px] text-base-content/40 mt-1">bounds a buffered call end to end and streamed silence once bytes flow; prefill is bounded by stream timeout</span>
                 </div>
                 <div>
                   <label class="label pb-1.5 pt-0 text-xs font-semibold text-base-content/70" for="provider-stream-timeout-{{.Name}}">Stream timeout</label>
                   <input type="text" name="stream_timeout" id="provider-stream-timeout-{{.Name}}" value="{{.StreamTimeout}}" placeholder="e.g. 15m, 0 = unbounded, blank = server default" class="input input-bordered input-sm w-full font-mono text-xs px-3 py-2 h-auto min-h-[2.25rem] rounded-lg">
+                  <span class="block text-[11px] text-base-content/40 mt-1">total streamed budget incl. prefill; 0 leaves only post-first-byte silence bounded</span>
                 </div>
                 <div class="flex justify-end gap-2 pt-2 border-t border-base-content/10">
                   <button type="button" class="btn btn-sm btn-ghost px-4 rounded-xl" onclick="document.getElementById('edit-modal-{{.Name}}').close()">Cancel</button>
@@ -2803,12 +2805,12 @@
       <div>
         <label class="label pb-1.5 pt-0 text-xs font-semibold text-base-content/70" for="server-timeout">Request timeout</label>
         <input type="text" name="timeout" id="server-timeout" value="{{.Server.Timeout}}" placeholder="e.g. 60s, blank = default 60s" class="input input-bordered input-sm w-full font-mono text-xs px-3 py-2 h-auto min-h-[2.25rem] rounded-lg">
-        <span class="text-[11px] text-base-content/40">bounds a buffered upstream call end to end</span>
+        <span class="text-[11px] text-base-content/40">bounds a buffered upstream call end to end, and streamed silence once bytes flow; prefill before the first byte is bounded by stream timeout</span>
       </div>
       <div>
         <label class="label pb-1.5 pt-0 text-xs font-semibold text-base-content/70" for="server-stream-timeout">Stream timeout</label>
         <input type="text" name="stream_timeout" id="server-stream-timeout" value="{{.Server.StreamTimeout}}" placeholder="e.g. 15m, 0 = unbounded, blank = default 15m" class="input input-bordered input-sm w-full font-mono text-xs px-3 py-2 h-auto min-h-[2.25rem] rounded-lg">
-        <span class="text-[11px] text-base-content/40">total wall-clock budget for one streamed generation; a restart drains in-flight streams for this long, at most 30m</span>
+        <span class="text-[11px] text-base-content/40">total wall-clock budget for one streamed generation, prefill included; 0 leaves only post-first-byte silence bounded. A restart drains in-flight streams for this long, at most 30m</span>
       </div>
     </div>
     <div class="flex justify-end pt-2 border-t border-base-content/10">

@@ -109,16 +109,20 @@ server:
 ```
 
 - `timeout` bounds how long the gateway waits on a provider. A buffered call is
-  capped end to end; a streamed generation is capped per silence, so a long
-  answer is not killed mid-flight. Sixty seconds is long enough to survive a
-  slow first token and short enough that a stalled generation fails over before
-  a client gives up. Server keep-alive stays a fixed 120s, independent of this
+  capped end to end; a streamed generation is capped per silence once bytes
+  flow, so a long answer is not killed mid-flight. Silence before the first
+  byte is prefill, not a stall: it is bounded by `stream_timeout`, not by
+  `timeout`, so a large prompt's slow first token survives. Sixty seconds is
+  short enough that a stalled generation fails over before the client gives
+  up. Server keep-alive stays a fixed 120s, independent of this
   value. The HTTP server also caps how long a client may spend sending the
   request body (60s); that bound is not this setting.
 - `stream_timeout` caps the total wall-clock time of one streamed generation,
   time to first byte included. Silence alone cannot end a stream that keeps
-  trickling bytes; this budget can. `0` (or `0s`) disables it, leaving a
-  generation bounded only by silence. A restart does not ignore this budget:
+  trickling bytes; this budget can. `0` (or `0s`) disables it, leaving only
+  post-first-byte silence bounded by `timeout` — a streamed generation that
+  never sends a first byte then hangs until the client gives up. A restart
+  does not ignore this budget:
   on SIGTERM the process drains in-flight streams for `stream_timeout`, and
   never longer than 30 minutes. `0` and any value above 30m both stop at that
   hard cap, so a hung generation cannot hold the process open. Response writes
@@ -126,16 +130,18 @@ server:
   cut a healthy generation.
 
 Both take a per-provider override (`providers[].timeout`,
-`providers[].stream_timeout`), which wins over the server value. Nothing caps
-time to first byte separately: the configured value governs it for streams and
-buffered calls alike.
+`providers[].stream_timeout`), which wins over the server value. Time to
+first byte is capped by `timeout` for buffered calls and by `stream_timeout`
+for streams.
 
 ### Combo chain budget
 
 A combo tries its targets one after another, and each target gets the full
 per-provider `timeout`. On a long chain that multiplies: four targets that each
 stall for 60s hold the request for four minutes, and the client gives up before
-the last target is ever tried.
+the last target is ever tried. A target silent before its first byte can hold
+for up to `stream_timeout` instead (prefill is bounded by the budget, not by
+`timeout`), so the chain budget matters more on long chains.
 
 `combos[].timeout` caps the whole chain instead. The budget is split evenly
 across the targets still to be tried, so one stalled target spends only its

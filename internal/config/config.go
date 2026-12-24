@@ -34,7 +34,8 @@ func (s Server) ParsedTimeout() time.Duration {
 
 // ParsedStreamTimeout returns the total wall-clock budget for one streamed
 // generation. Unlike the request timeout, a zero budget is meaningful: it
-// leaves streamed generations unbounded, so only silence is bounded.
+// leaves streamed generations unbounded, so only post-first-byte silence is
+// bounded (by the request timeout).
 func (s Server) ParsedStreamTimeout() time.Duration {
 	return parseStreamTimeout(s.StreamTimeout, 15*time.Minute)
 }

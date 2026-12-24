@@ -13,7 +13,45 @@ import (
 	"time"
 )
 
+// Silence after the first byte is a stall: the guard cancels once the
+// upstream goes quiet past the idle window.
 func TestIdleGuardCancelsOnStall(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	guard := NewIdleGuard(50*time.Millisecond, 0, cancel)
+	defer guard.Stop()
+
+	pr, pw := io.Pipe()
+	defer pw.Close()
+	reader := guard.Wrap(pr)
+	go func() {
+		buf := make([]byte, 8)
+		for {
+			if _, err := reader.Read(buf); err != nil {
+				return
+			}
+		}
+	}()
+
+	// One byte arms the idle countdown; silence after it is a stall.
+	if _, err := pw.Write([]byte("x")); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+
+	select {
+	case <-ctx.Done():
+	case <-time.After(3 * time.Second):
+		t.Fatal("context not canceled after the upstream went silent")
+	}
+	if got := guard.Err(context.Canceled); !errors.Is(got, ErrUpstreamStall) {
+		t.Fatalf("guard.Err = %v, want ErrUpstreamStall", got)
+	}
+}
+
+// Silence before the first byte is prefill, not a stall: a slow first token
+// must not cancel the generation. Only the budget, armed at construction,
+// bounds a generation that never produces a byte.
+func TestIdleGuardIgnoresSilenceBeforeFirstByte(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	guard := NewIdleGuard(50*time.Millisecond, 0, cancel)
@@ -21,14 +59,30 @@ func TestIdleGuardCancelsOnStall(t *testing.T) {
 
 	select {
 	case <-ctx.Done():
-		t.Fatal("context canceled before the idle timeout elapsed")
-	case <-time.After(10 * time.Millisecond):
+		t.Fatal("context canceled during prefill silence, before any byte arrived")
+	case <-time.After(200 * time.Millisecond):
 	}
+	if err := ctx.Err(); err != nil {
+		t.Fatalf("context canceled although no byte ever arrived: %v", err)
+	}
+}
+
+// A generation that never reaches its first byte is ended by the budget, not
+// by the idle bound: prefill is bounded in total, just not in silence.
+func TestIdleGuardBudgetEndsSilentPrefill(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	guard := NewIdleGuard(200*time.Millisecond, 150*time.Millisecond, cancel)
+	defer guard.Stop()
 
 	select {
 	case <-ctx.Done():
 	case <-time.After(3 * time.Second):
-		t.Fatal("context not canceled after the upstream went silent")
+		t.Fatal("budget did not end a generation that never produced a byte")
+	}
+	got := guard.Err(context.Canceled)
+	if !errors.Is(got, ErrUpstreamStall) || !strings.Contains(got.Error(), "generation exceeded") {
+		t.Fatalf("guard.Err = %v, want the stream budget named as the bound", got)
 	}
 }
 

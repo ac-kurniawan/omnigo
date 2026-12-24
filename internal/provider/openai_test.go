@@ -253,6 +253,87 @@ func TestOpenAIChatStreamStallAborts(t *testing.T) {
 	}
 }
 
+// A large prompt spends its prefill silent: the upstream sends headers, then
+// nothing for longer than the idle window, then the generation. That silence
+// is progress, not a stall — the stream timeout is the bound that ends a
+// generation that never produces a first byte.
+func TestOpenAIChatStreamSlowPrefillSurvives(t *testing.T) {
+	const idle = 80 * time.Millisecond
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		flusher, _ := w.(http.Flusher)
+		if flusher != nil {
+			flusher.Flush()
+		}
+		// Prefill: silence well past the idle window, then the reply.
+		time.Sleep(3 * idle)
+		_, _ = w.Write([]byte(`data: {"choices":[{"delta":{"content":"ok"},"finish_reason":null}]}` + "\n\n"))
+		_, _ = w.Write([]byte(`data: {"choices":[{"delta":{},"finish_reason":"stop"}]}` + "\n\n"))
+		_, _ = w.Write([]byte("data: [DONE]\n\n"))
+		if flusher != nil {
+			flusher.Flush()
+		}
+	}))
+	defer srv.Close()
+
+	p := NewOpenAI(Config{
+		Name:          "openai",
+		BaseURL:       srv.URL,
+		Timeout:       idle,
+		StreamTimeout: 10 * time.Second,
+	}, staticStore{Credentials{APIKey: "sk-test"}})
+
+	rec := httptest.NewRecorder()
+	err := p.ChatCompletion(context.Background(), ChatRequest{Model: "gpt-4o", Stream: true, Raw: []byte(`{"model":"gpt-4o","messages":[]}`)}, rec)
+	if err != nil {
+		t.Fatalf("slow prefill aborted the stream: %v", err)
+	}
+	if !strings.Contains(rec.Body.String(), "ok") {
+		t.Fatalf("reply = %q, want the ok chunk", rec.Body.String())
+	}
+}
+
+// The deferred idle bound is not a removal: once bytes flow, silence longer
+// than the idle window is still a stall and still aborts.
+func TestOpenAIChatStreamStallAfterFirstByteAborts(t *testing.T) {
+	const idle = 80 * time.Millisecond
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		flusher, _ := w.(http.Flusher)
+		_, _ = w.Write([]byte("data: chunk1\n\n"))
+		if flusher != nil {
+			flusher.Flush()
+		}
+		<-release
+	}))
+	defer srv.Close()
+	defer close(release)
+
+	p := NewOpenAI(Config{
+		Name:          "openai",
+		BaseURL:       srv.URL,
+		Timeout:       idle,
+		StreamTimeout: 10 * time.Second,
+	}, staticStore{Credentials{APIKey: "sk-test"}})
+
+	rec := httptest.NewRecorder()
+	done := make(chan error, 1)
+	go func() {
+		done <- p.ChatCompletion(context.Background(), ChatRequest{Model: "gpt-4o", Stream: true}, rec)
+	}()
+
+	select {
+	case err := <-done:
+		if !errors.Is(err, ErrUpstreamStall) {
+			t.Fatalf("err = %v, want ErrUpstreamStall", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("silent upstream did not abort the stream")
+	}
+}
+
 func TestOpenAITimeoutConfigured(t *testing.T) {
 	store := staticStore{Credentials{APIKey: "sk-test"}}
 	p1 := NewOpenAI(Config{Name: "openai", BaseURL: "https://example.com", Timeout: 15 * time.Second}, store)

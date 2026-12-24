@@ -19,8 +19,9 @@ var ErrUpstreamStall = errors.New("upstream stalled")
 
 // StreamClient returns a client with no wall-clock deadline, for streaming
 // generations. Total generation time cannot bound a stream: a long answer and
-// a dead connection look identical to a clock. IdleGuard bounds silence
-// instead, and its stream budget bounds a generation that never finishes.
+// a dead connection look identical to a clock. IdleGuard bounds post-first-byte
+// silence instead, and its stream budget bounds a generation that never
+// finishes — prefill silence included.
 //
 // The transport disables HTTP/2 multiplexing. A healthy multiplexed connection
 // carries every stream to one host at once, so one silent stream holds the
@@ -102,7 +103,7 @@ func CloseStreamIdleConnections() {
 // StreamBudget returns the total wall-clock budget for one generation: the
 // configured stream timeout when streaming, and 0 (unbounded) otherwise, since
 // a buffered exchange is already bounded by its client timeout. A non-positive
-// total leaves a stream unbounded, so only silence is bounded.
+// total leaves a stream unbounded, so only post-first-byte silence is bounded.
 func StreamBudget(total time.Duration, streaming bool) time.Duration {
 	if !streaming {
 		return 0
@@ -128,6 +129,11 @@ func ClientFor(stream, buffered *http.Client, streaming bool) *http.Client {
 // cap. Wrap the response body with Wrap, then Stop the guard once the body is
 // closed. A nil cancel disables the guard, a non-positive idle disables the
 // silence bound, and a non-positive budget disables the total bound.
+//
+// The idle bound arms at the first byte, not at construction: prefill of a
+// large prompt is silent by nature, and silence before the first byte is
+// progress still being made, not a stall. The budget — armed at construction —
+// is the bound that ends a generation that never reaches its first byte.
 type IdleGuard struct {
 	idle   time.Duration
 	budget time.Duration
@@ -138,6 +144,9 @@ type IdleGuard struct {
 	timer    *time.Timer
 	total    *time.Timer
 	stallErr error
+	// started records whether any byte has arrived; the idle timer stays
+	// disarmed until then (see the type comment).
+	started bool
 }
 
 func NewIdleGuard(idle, budget time.Duration, cancel context.CancelFunc) *IdleGuard {
@@ -146,7 +155,10 @@ func NewIdleGuard(idle, budget time.Duration, cancel context.CancelFunc) *IdleGu
 		return g
 	}
 	if idle > 0 {
+		// The timer exists so touch has something to reset, but it stays
+		// disarmed until the first byte arrives.
 		g.timer = time.AfterFunc(idle, g.onIdle)
+		g.timer.Stop()
 	}
 	if budget > 0 {
 		g.total = time.AfterFunc(budget, g.onBudget)
@@ -158,6 +170,12 @@ func (g *IdleGuard) onIdle() {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if g.stallErr != nil {
+		return
+	}
+	if !g.started {
+		// Fired before the first byte (armed-then-stopped race at
+		// construction): prefill silence is not a stall, and the countdown
+		// stays disarmed until touch arms it at the first byte.
 		return
 	}
 	// Data may have arrived between the fire and this lock; recheck instead of
@@ -193,6 +211,14 @@ func (g *IdleGuard) touch() {
 	// A fast stream resets the timer many times a second. Skip the runtime
 	// reset until the countdown has run past its halfway point; a stall still
 	// fires after a full idle of silence, and onIdle rechecks a late timer.
+	if !g.started {
+		// First byte: arm the countdown. The prefill silence before it was
+		// bounded by the budget, not by idle.
+		g.started = true
+		g.last = time.Now()
+		g.timer.Reset(g.idle)
+		return
+	}
 	if since := time.Since(g.last); since < g.idle/2 {
 		return
 	}
