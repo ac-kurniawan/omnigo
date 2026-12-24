@@ -124,3 +124,64 @@ func TestEffortVariantsNormaliseASuffixedInput(t *testing.T) {
 		t.Fatalf("EffortVariants = %v, want %v", got, want)
 	}
 }
+
+func TestPickerModelsKeepsLiteralModelWhenSuffixIsNotAnOfferedLevel(t *testing.T) {
+	cases := []struct {
+		name        string
+		providerTyp string
+		catalog     []string
+		want        []PickerEntry
+	}{
+		{
+			name:        "openai deepseek max suffix is part of the upstream id",
+			providerTyp: "openai",
+			catalog:     []string{"routers9/deepseek-v4.1-flash-1214-max"},
+			want: []PickerEntry{
+				{Model: "routers9/deepseek-v4.1-flash-1214-max"},
+			},
+		},
+		{
+			name:        "openai deepseek base and max variant are separate rows",
+			providerTyp: "openai",
+			catalog: []string{
+				"routers9/deepseek-v4.1-flash-1214-max",
+				"routers9/deepseek-v4.1-flash-1214",
+			},
+			want: []PickerEntry{
+				{Model: "routers9/deepseek-v4.1-flash-1214-max"},
+				{Model: "routers9/deepseek-v4.1-flash-1214", Levels: []string{"low", "medium", "high"}},
+			},
+		},
+		{
+			name:        "openai thinking marker stays a literal model",
+			providerTyp: "openai",
+			catalog:     []string{"deepseek-v4.1-flash-thinking"},
+			want: []PickerEntry{
+				{Model: "deepseek-v4.1-flash-thinking"},
+			},
+		},
+		{
+			name:        "antigravity offered level variant still collapses onto its base",
+			providerTyp: "antigravity",
+			catalog:     []string{"gemini-3.7-flash-high"},
+			want: []PickerEntry{
+				{Model: "gemini-3.7-flash", Levels: []string{"low", "medium", "high"}},
+			},
+		},
+		{
+			name:        "codex offered max level still collapses onto its base",
+			providerTyp: "codex",
+			catalog:     []string{"gpt-6-astra-max"},
+			want: []PickerEntry{
+				{Model: "gpt-6-astra", Levels: []string{"low", "medium", "high", "xhigh", "max", "ultra"}},
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := PickerModels(tc.providerTyp, tc.catalog); !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("PickerModels(%q, %v) = %+v, want %+v", tc.providerTyp, tc.catalog, got, tc.want)
+			}
+		})
+	}
+}

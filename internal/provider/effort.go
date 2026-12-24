@@ -1,6 +1,10 @@
 package provider
 
-import "github.com/ac-kurniawan/omnigo/internal/effort"
+import (
+	"slices"
+
+	"github.com/ac-kurniawan/omnigo/internal/effort"
+)
 
 // antigravityLevels is the fixed effort set Antigravity models accept. It is
 // shared with the capability table so the picker and the capability report
@@ -89,7 +93,10 @@ type PickerEntry struct {
 // catalog lists only as level variants (gemini-3.7-flash-low/high) collapses
 // into one row on its base, because Antigravity takes its effort in the model
 // id; the plain base stays one row, so nothing that used to be selectable
-// disappears. A model with no variants keeps its literal id and no levels.
+// disappears. A model whose trailing token is not one of the levels its base
+// offers (routers9/deepseek-v4.1-flash-1214-max on an openai provider, where
+// "max" is part of the upstream id) keeps its literal id and no levels, so
+// collapsing never invents a base id the catalog does not list.
 //
 // The result is deduplicated by model, in first-seen order.
 func PickerModels(providerType string, models []string) []PickerEntry {
@@ -97,10 +104,10 @@ func PickerModels(providerType string, models []string) []PickerEntry {
 	seen := make(map[string]bool, len(models))
 	rows := make([]PickerEntry, 0, len(models))
 	for _, model := range models {
-		base := effort.Base(model)
+		base, suffix, found := effort.Split(model)
 		levels := effortVariants(providerType, base, families)
 		entry := PickerEntry{Model: model}
-		if len(levels) > 0 {
+		if len(levels) > 0 && (!found || slices.Contains(levels, suffix)) {
 			// A level variant collapses onto its base row, which then carries
 			// the level as a dropdown value instead of its own row.
 			entry = PickerEntry{Model: base, Levels: levels}
