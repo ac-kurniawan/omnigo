@@ -272,8 +272,12 @@ dashboard:
 
 ### Quota (optional)
 
-OmniGo polls each OAuth provider's quota endpoint in the background and shows
-per-account quota in the dashboard, on the provider's account cards.
+OmniGo polls each provider's quota endpoint in the background and shows
+per-account quota in the dashboard, on the provider's account cards. OpenCode
+Go providers poll the documented `/v1/usage` meters (5-hour, weekly, monthly);
+a Zen PAYG wallet balance has no API-key endpoint and is not shown. OpenCode
+serves from one configured credential, so its quota is display-only:
+`auto_drain` never parks it, because there is no account pool to drain from.
 
 ```yaml
 quota:
@@ -304,13 +308,14 @@ Three rules keep quota from removing capacity it should not:
    drains an account. Only an explicit upstream exhaustion signal drains.
 2. Codex exhaustion follows `rate_limit.allowed`/`limit_reached`, **not**
    `used_percent`. An account can serve normally with a window at 100%.
+   OpenCode Go follows the same rule on its `rate-limited` meter status.
 3. Antigravity reports one bucket per model; a bucket at zero remaining with no
    reset time is treated as unknown rather than drained for an arbitrary
    period.
 
 Quota data is held in memory only and never written to disk. Quota endpoints
-for both providers are private upstream interfaces and may change without
-notice; when they do, the affected account reports **unavailable**.
+are private upstream interfaces and may change without notice; when they do,
+the affected account reports **unavailable**.
 
 ### Metrics (optional)
 
